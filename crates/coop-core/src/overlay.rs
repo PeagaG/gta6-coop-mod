@@ -93,6 +93,7 @@ struct WndClassExW {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn RegisterClassExW(wc: *const WndClassExW) -> u16;
+    fn UnregisterClassW(class_name: *const u16, inst: *mut c_void) -> i32;
     fn CreateWindowExW(
         ex_style: u32,
         class_name: *const u16,
@@ -560,8 +561,9 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
 
     // SAFETY: cria janela Win32 compacta vinculada como owned popup da janela real do jogo
     // (ZERO WS_EX_LAYERED / ZERO alpha sobre a tela do jogo; oculta fora de foco e com [Home]).
-    let (hwnd, tag_hwnds) = unsafe {
+    let (hwnd, tag_hwnds, hinst_reg) = unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
+        UnregisterClassW(class_name.as_ptr(), hinst);
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
@@ -617,7 +619,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             }
             *slot = th;
         }
-        (hwnd, tag_hwnds)
+        (hwnd, tag_hwnds, hinst)
     };
 
     let face = to_wide("Segoe UI");
@@ -1127,5 +1129,6 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             }
         }
         DestroyWindow(hwnd);
+        UnregisterClassW(class_name.as_ptr(), hinst_reg);
     }
 }
