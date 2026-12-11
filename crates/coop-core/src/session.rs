@@ -9,6 +9,7 @@
 
 use crate::config::{CoopConfig, RolePref, log_core};
 use crate::engine::{GameEngine, LocalSnapshot, LocoState, dist_sq};
+use crate::crash_log;
 use crate::explosion_hook;
 use crate::heist::{HeistKind, HeistManager};
 use crate::input::{
@@ -223,7 +224,7 @@ impl CoopSession {
             public_rooms: Vec::new(),
             rooms_rx,
             toast: Some((
-                "GTA VI Co-op v1.4.8 (Modo Solo)! [F5] Criar ou Entrar em Sala".into(),
+                "GTA VI Co-op v1.4.9 (Modo Solo)! [F5] Criar ou Entrar em Sala".into(),
                 now,
             )),
             gamepad: GamepadTracker::default(),
@@ -293,6 +294,7 @@ impl CoopSession {
     }
 
     pub fn tick(&mut self) {
+        crash_log::crumb("tick");
         let now = Instant::now();
 
         // End alterna Co-op ligado/pausado ao vivo
@@ -462,14 +464,22 @@ impl CoopSession {
         // 4. Sistema de Revive + Protecao de cutscenes
         self.gamepad.poll();
         if world_settled {
+            crash_log::crumb("step_revive");
             self.step_revive(now, &local);
             // 5. Atalhos rapidos (Teclado + Controle Xbox/PS), Carona Natural Y/F, Tiros, Fala e Bolsas
+            crash_log::crumb("step_natural_ride");
             self.step_natural_ride(&local);
+            crash_log::crumb("step_hotkeys");
             self.step_hotkeys(now, &local);
+            crash_log::crumb("step_local_shooting");
             self.step_local_shooting(now, &local, &sc_now);
+            crash_log::crumb("step_local_explosions");
             self.step_local_explosions();
+            crash_log::crumb("step_radio_sync");
             self.step_radio_sync(now, &local);
+            crash_log::crumb("step_speech_sync");
             self.step_speech_sync(now, &local);
+            crash_log::crumb("step_world_drops");
             self.step_world_drops(now, &local);
         }
 
@@ -494,6 +504,7 @@ impl CoopSession {
         // 7. Enviar estado local a 20 Hz (incluindo outfit_hash, arma e mira reais!)
         if now.duration_since(self.last_player_send) >= PLAYER_SEND_INTERVAL {
             self.last_player_send = now;
+            crash_log::crumb("send_local_state");
             self.send_local_state(&local);
         }
 
@@ -514,6 +525,7 @@ impl CoopSession {
                     exclude.push(p.veh_ptr);
                 }
             }
+            crash_log::crumb("scan_host_entities");
             let items = self.engine.scan_host_entities(
                 local.pos,
                 self.cfg.npc_radius,
@@ -531,7 +543,9 @@ impl CoopSession {
 
         // 9. Atualizar puppets dos amigos e NPCs replicados SOMENTE apos mundo estavel (evita crash no loading!)
         if world_settled {
+            crash_log::crumb("step_remote_peers");
             self.step_remote_peers(now, &local);
+            crash_log::crumb("step_replicated_npcs");
             self.step_replicated_npcs(now, &local, &sc_now);
         }
     }
@@ -1128,6 +1142,22 @@ impl CoopSession {
                 }
                 NetIn::Event(ev) => {
                     if world_settled {
+                        crash_log::crumb(match &ev {
+                            CoopEvent::Shot { .. } => "evento Shot",
+                            CoopEvent::EntityHit { .. } => "evento EntityHit",
+                            CoopEvent::CrimeReport { .. } => "evento CrimeReport",
+                            CoopEvent::Revive { .. } => "evento Revive",
+                            CoopEvent::SwapProtagReq { .. } => "evento SwapProtagReq",
+                            CoopEvent::SwapProtagAck { .. } => "evento SwapProtagAck",
+                            CoopEvent::SlowMoRule { .. } => "evento SlowMoRule",
+                            CoopEvent::Explosion { .. } => "evento Explosion",
+                            CoopEvent::HeistState { .. } => "evento HeistState",
+                            CoopEvent::Speech { .. } => "evento Speech",
+                            CoopEvent::ObjectDrop { .. } => "evento ObjectDrop",
+                            CoopEvent::ObjectMove { .. } => "evento ObjectMove",
+                            CoopEvent::ObjectPickup { .. } => "evento ObjectPickup",
+                            CoopEvent::Radio { .. } => "evento Radio",
+                        });
                         self.handle_event(now, local, ev);
                     }
                 }
@@ -2702,7 +2732,7 @@ impl CoopSession {
         }
         log_core(
             &self.cfg.stuff_dir,
-            "coop_core v1.4.8 encerrado com seguranca.",
+            "coop_core v1.4.9 encerrado com seguranca.",
         );
     }
 }

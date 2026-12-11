@@ -1,6 +1,7 @@
-//! Ponto de entrada C-ABI de `coop_core.dll` v1.4.8 (recarregavel ao vivo pelo `dxgi.dll`).
+//! Ponto de entrada C-ABI de `coop_core.dll` v1.4.9 (recarregavel ao vivo pelo `dxgi.dll`).
 
 mod config;
+mod crash_log;
 mod engine;
 mod explosion_hook;
 mod heist;
@@ -39,6 +40,7 @@ pub unsafe extern "C" fn coop_core_init(
     let cfg = CoopConfig::load(&stuff_dir);
     let rvas = Rvas::load_with_overrides(&stuff_dir);
 
+    let crash_ok = crash_log::install(&stuff_dir);
     input::install_hooks();
     let script_ok = script_bridge::install(game_base);
     let sky_ok = sky_cam::install(game_base);
@@ -46,7 +48,7 @@ pub unsafe extern "C" fn coop_core_init(
     log_core(
         &stuff_dir,
         &format!(
-            "coop_core v1.4.8 inicializado (game_base={game_base:#x}, script_bridge={script_ok}, sky_cam={sky_ok}, explosion_hook={expl_ok}, anti_slowmo={}, sync_npcs={}, revive={})",
+            "coop_core v1.4.9 inicializado (game_base={game_base:#x}, script_bridge={script_ok}, sky_cam={sky_ok}, explosion_hook={expl_ok}, crash_log={crash_ok}, anti_slowmo={}, sync_npcs={}, revive={})",
             cfg.anti_slowmo, cfg.sync_npcs, cfg.revive_enabled
         ),
     );
@@ -77,4 +79,7 @@ pub extern "C" fn coop_core_shutdown() {
     if let Some(sess) = guard.take() {
         sess.shutdown();
     }
+    drop(guard);
+    // Por ultimo: o handler aponta para o codigo desta DLL, que sai da memoria no reload.
+    crash_log::uninstall();
 }

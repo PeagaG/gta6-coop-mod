@@ -723,6 +723,7 @@ unsafe fn step_script_frame(base: usize) {
     // 1. Ler todos os estados reais do jogador local (arma, mira, agachar, pular, correr, tiro)
     // SAFETY: thread de script eleita, natives verificadas da 1.0.2.1.
     unsafe {
+        crate::crash_log::crumb_script("script: estado local");
         let me = call_native(base, PLAYER_PED_ID_HANDLER, &[]);
         let g = [me[0], me[1]];
         let mut st = LocalScriptStatus {
@@ -782,6 +783,7 @@ unsafe fn step_script_frame(base: usize) {
                 }
             }
         }
+        crate::crash_log::crumb_script("script: fila de dano");
         let pending: Vec<([u64; 2], i32)> = DAMAGE_QUEUE
             .try_lock()
             .map(|mut q| std::mem::take(&mut *q))
@@ -834,6 +836,7 @@ unsafe fn step_script_frame(base: usize) {
             });
         }
 
+        crate::crash_log::crumb_script("script: clima/hora");
         // Sincronia nativa de clima/hora no Cliente (no max 1x/segundo e nunca em cutscene!)
         if !st.screen_busy && !st.in_cutscene && frame >= WORLD_NEXT_FRAME.load(Ordering::Relaxed) {
             WORLD_NEXT_FRAME.store(frame + 60, Ordering::Relaxed);
@@ -931,6 +934,7 @@ unsafe fn step_script_frame(base: usize) {
                 rt.initialized = true;
                 call_native(base, nat::ACTIVATE_PHYSICS, &pg);
             }
+            crate::crash_log::crumb_script("script: puppet protecao");
             if frame >= rt.protect_at {
                 rt.protect_at = frame + 120;
                 call_native(
@@ -984,12 +988,14 @@ unsafe fn step_script_frame(base: usize) {
                 }
             }
 
+            crate::crash_log::crumb_script("script: puppet arma");
             // Arma real na mao (verifica/equipa/procura colecao)
             if frame >= rt.weapon_at {
                 rt.weapon_at = frame + 12;
                 step_puppet_weapon(base, rt, pg, frame);
             }
 
+            crate::crash_log::crumb_script("script: puppet pulo");
             // Pular (`TASK_JUMP`)
             if rt.order.jump_seq != rt.last_jump_seq {
                 rt.last_jump_seq = rt.order.jump_seq;
@@ -997,6 +1003,7 @@ unsafe fn step_script_frame(base: usize) {
                 rt.walk_sent = None;
             }
 
+            crate::crash_log::crumb_script("script: puppet cobertura");
             // Cobertura (`TASK_PUT_PED_DIRECTLY_INTO_COVER` no ponto do parceiro)
             if let Some(cp) = rt.order.cover_at {
                 if !rt.cover_prev
@@ -1035,6 +1042,7 @@ unsafe fn step_script_frame(base: usize) {
                 rt.walk_sent = None;
             }
 
+            crate::crash_log::crumb_script("script: puppet agachar");
             // Agachar parado (`TASK_DUCK`) vs Levantar; agachado andando segue o passo.
             let want_crouch = rt.order.crouch && rt.order.aim.is_none() && rt.order.walk.is_none();
             if want_crouch {
@@ -1054,6 +1062,7 @@ unsafe fn step_script_frame(base: usize) {
             }
             rt.crouch_prev = want_crouch;
 
+            crate::crash_log::crumb_script("script: puppet mira");
             // Mirar andando (`TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD`)
             if let Some((go, at)) = rt.order.aim {
                 let moved = rt
@@ -1089,6 +1098,7 @@ unsafe fn step_script_frame(base: usize) {
                 rt.aim_sent = None;
             }
 
+            crate::crash_log::crumb_script("script: puppet andar");
             // Andar / Trotar / Correr (`TASK_GO_TO_COORD_ANY_MEANS`) ou Parar (`TASK_STAND_STILL`)
             if !want_crouch {
                 match rt.order.walk {
