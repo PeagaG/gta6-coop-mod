@@ -696,6 +696,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
         };
 
         let Some(grc) = game_rect else {
+            crate::input::set_menu_blocking_input(false);
             if is_shown {
                 // SAFETY: oculta imediatamente quando Alt+Tab / CMD esta na frente.
                 unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -776,6 +777,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                 }
             }
         }
+        crate::input::set_menu_blocking_input(menu_open && !overlay_hidden);
 
         let gw = grc.right - grc.left;
         let gh = grc.bottom - grc.top;
@@ -996,7 +998,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         SelectObject(mdc, font_title);
                         draw_text(
                             mdc,
-                            "GTA VI CO-OP UNIVERSAL  v1.4.4",
+                            "GTA VI CO-OP UNIVERSAL  v1.4.5",
                             s(14),
                             s(12),
                             ww - s(14),
@@ -1118,6 +1120,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    crate::input::set_menu_blocking_input(false);
     // SAFETY: limpa fontes e janelas Win32 antes de encerrar a thread.
     unsafe {
         DeleteObject(font_title);

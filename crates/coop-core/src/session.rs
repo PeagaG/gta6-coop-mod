@@ -213,7 +213,7 @@ impl CoopSession {
             public_rooms: Vec::new(),
             rooms_rx,
             toast: Some((
-                "GTA VI Co-op v1.4.4 (Modo Solo)! [F5 / LB+RB] Criar ou Entrar em Sala".into(),
+                "GTA VI Co-op v1.4.5 (Modo Solo)! [F5 / LB+RB] Criar ou Entrar em Sala".into(),
                 now,
             )),
             gamepad: GamepadTracker::default(),
@@ -2447,6 +2447,6 @@ impl CoopSession {
         if let Some(ui) = self.ui.take() {
             ui.stop();
         }
-        log_core(&self.cfg.stuff_dir, "coop_core v1.4.4 encerrado com seguranca.");
+        log_core(&self.cfg.stuff_dir, "coop_core v1.4.5 encerrado com seguranca.");
     }
 }
