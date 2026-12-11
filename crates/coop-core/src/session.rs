@@ -129,6 +129,7 @@ pub struct CoopSession {
     last_hud_push: Instant,
     last_spawn_at: Instant,
     last_shot_sent: Instant,
+    last_purge_at: Instant,
     world_ready_since: Option<Instant>,
     last_host_heard: Option<Instant>,
     applied_join_setup: bool,
@@ -219,6 +220,7 @@ impl CoopSession {
             last_hud_push: now - HUD_PUSH_INTERVAL,
             last_spawn_at: now - SPAWN_COOLDOWN,
             last_shot_sent: now - Duration::from_secs(1),
+            last_purge_at: now - Duration::from_secs(5),
             world_ready_since: None,
             last_host_heard: None,
             applied_join_setup: false,
@@ -230,7 +232,7 @@ impl CoopSession {
             sky: None,
             public_rooms: Vec::new(),
             rooms_rx,
-            toast: Some(("GTA VI Co-op v1.4.2 carregado! [F5 / LB+RB] Salas | [Home] Ocultar".into(), now)),
+            toast: Some(("GTA VI Co-op v1.4.3 carregado! [F5 / LB+RB] Salas | [Home] Ocultar".into(), now)),
             gamepad: GamepadTracker::default(),
             f11_prev: false,
             f12_prev: false,
@@ -409,8 +411,29 @@ impl CoopSession {
                 && self
                     .last_host_heard
                     .is_some_and(|t| now.duration_since(t) < HOST_SILENCE_TIMEOUT);
-            self.engine
-                .set_local_population_suppressed(self.cfg.suppress_client_population && host_alive);
+            let suppress = self.cfg.suppress_client_population && host_alive;
+            self.engine.set_local_population_suppressed(suppress);
+            if suppress
+                && self.cfg.sync_npcs
+                && now.duration_since(self.last_purge_at) >= Duration::from_millis(1500)
+            {
+                self.last_purge_at = now;
+                let mut keep = Vec::with_capacity(1 + self.peers.len() + self.npc_slots.len());
+                keep.push(local.ped_ptr);
+                for p in self.peers.values() {
+                    if p.ped_ptr != 0 {
+                        keep.push(p.ped_ptr);
+                    }
+                }
+                for r in self.npc_slots.values() {
+                    if r.ped_ptr != 0 {
+                        keep.push(r.ped_ptr);
+                    }
+                }
+                let _ = self
+                    .engine
+                    .purge_local_ambient_peds(local.pos, self.cfg.npc_radius, &keep, 6);
+            }
             if !host_alive && !self.npc_slots.is_empty() {
                 self.cleanup_replicated_entities();
             }
@@ -2343,15 +2366,20 @@ impl CoopSession {
             if rep.ped_ptr == 0
                 && now.duration_since(self.last_spawn_at) >= SPAWN_COOLDOWN
                 && let Some(mid) = self.engine.ensure_model_loaded(rep.last_snap.model)
-                && let Some(ped) =
-                    self.engine
-                        .spawn_ped_direct(mid, rep.last_snap.pos, rep.last_snap.heading, false)
             {
-                let (base_hp, _) = self.engine.ped_health(ped);
-                rep.ped_ptr = ped;
-                rep.equipped_weapon = 0;
-                rep.last_hp = base_hp;
-                self.last_spawn_at = now;
+                let ground_pos = self.engine.snap_ped_pos_to_ground(rep.last_snap.pos);
+                if let Some(ped) = self.engine.spawn_ped_direct(
+                    mid,
+                    ground_pos,
+                    rep.last_snap.heading,
+                    false,
+                ) {
+                    let (base_hp, _) = self.engine.ped_health(ped);
+                    rep.ped_ptr = ped;
+                    rep.equipped_weapon = 0;
+                    rep.last_hp = base_hp;
+                    self.last_spawn_at = now;
+                }
             }
 
             if rep.ped_ptr == 0 {
@@ -2436,6 +2464,6 @@ impl CoopSession {
         if let Some(ui) = self.ui.take() {
             ui.stop();
         }
-        log_core(&self.cfg.stuff_dir, "coop_core v1.4.2 encerrado com seguranca.");
+        log_core(&self.cfg.stuff_dir, "coop_core v1.4.3 encerrado com seguranca.");
     }
 }

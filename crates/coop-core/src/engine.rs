@@ -446,7 +446,8 @@ impl GameEngine {
 
         // Teleporte de recuperacao apenas para saltos longos (> 18 m) ou queda de altura (> 6 m)
         if err_3d > 18.0 || dz.abs() > 6.0 {
-            self.move_ped(ped, target_pos, [0.0; 3], heading, true);
+            let grounded = self.snap_ped_pos_to_ground(target_pos);
+            self.move_ped(ped, grounded, [0.0; 3], heading, true);
             *loco = None;
             return;
         }
@@ -456,7 +457,8 @@ impl GameEngine {
             if err_xy > 6.0 {
                 let stuck_t = st.stuck_since.get_or_insert(now);
                 if now.duration_since(*stuck_t) > Duration::from_millis(3500) {
-                    self.move_ped(ped, target_pos, [0.0; 3], heading, true);
+                    let grounded = self.snap_ped_pos_to_ground(target_pos);
+                    self.move_ped(ped, grounded, [0.0; 3], heading, true);
                     *loco = None;
                     return;
                 }
@@ -1916,6 +1918,10 @@ impl GameEngine {
             if exclude_ptrs.contains(&ent) {
                 return;
             }
+            // NUNCA envia peds sentados dentro de carros (sem o carro replicado, eles flutuavam no ar!)
+            if self.read_ped_vehicle_ptr(ent).is_some() {
+                return;
+            }
             let Some((pos, heading)) = self.entity_pos_heading(ent) else { return };
             let d2 = dist_sq(origin, pos);
             if d2 > max_d2 {
@@ -1945,44 +1951,53 @@ impl GameEngine {
             ));
         });
 
-        self.iter_pool(self.rvas.vehicle_pool, |ent| {
-            if exclude_ptrs.contains(&ent) {
-                return;
-            }
-            let Some((pos, heading)) = self.entity_pos_heading(ent) else { return };
-            let d2 = dist_sq(origin, pos);
-            if d2 > max_d2 {
-                return;
-            }
-            let model = self.entity_model_hash64(ent);
-            if model == 0 {
-                return;
-            }
-            // SAFETY: offset veh_siren_flags validado.
-            let siren = unsafe { (rd::<u32>(ent + self.rvas.veh_siren_flags) & 1) != 0 };
-            let (kind, flags, prio) = if siren {
-                (ekind::COP_VEHICLE, eflags::SIREN, 0)
-            } else {
-                (ekind::VEHICLE, 0, 2)
-            };
-            cands.push((
-                prio,
-                d2,
-                EntitySnap {
-                    kind,
-                    flags,
-                    hp: 1000,
-                    model,
-                    pos,
-                    heading,
-                    vel: [0.0; 3],
-                    weapon: 0,
-                },
-            ));
-        });
-
         cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         cands.into_iter().take(max_count).map(|(_, _, s)| s).collect()
+    }
+
+    /// Ajusta a altura Z de um ped a pe usando `WorldProbe` raycast para colar os pes no chao
+    /// (evita NPCs replicados spawnarem ou teleportarem flutuando no ar).
+    pub fn snap_ped_pos_to_ground(&self, pos: [f32; 3]) -> [f32; 3] {
+        let start = [pos[0], pos[1], pos[2] + 1.2];
+        let end = [pos[0], pos[1], pos[2] - 5.0];
+        if let Some(hit) = self.worldprobe_raycast(0, start, end) {
+            [pos[0], pos[1], hit[2] + 0.92]
+        } else {
+            pos
+        }
+    }
+
+    /// Remove gradualmente (ate `max_remove` por chamada) pedestres ambientes locais antigos no Cliente
+    /// quando o modo espelhado do Host esta ativo, para que os NPCs locais nao se misturem com os do Host.
+    pub fn purge_local_ambient_peds(
+        &self,
+        origin: [f32; 3],
+        radius: f32,
+        keep_ptrs: &[usize],
+        max_remove: usize,
+    ) -> usize {
+        let max_d2 = radius * radius;
+        let mut victims = Vec::with_capacity(max_remove);
+        self.iter_pool(self.rvas.ped_pool, |ent| {
+            if victims.len() >= max_remove || keep_ptrs.contains(&ent) {
+                return;
+            }
+            // Preserva peds dentro de carros para nao deixar carros fantasma rodando sem motorista
+            if self.read_ped_vehicle_ptr(ent).is_some() {
+                return;
+            }
+            let Some((pos, _)) = self.entity_pos_heading(ent) else {
+                return;
+            };
+            if dist_sq(origin, pos) <= max_d2 {
+                victims.push(ent);
+            }
+        });
+        let n = victims.len();
+        for ent in victims {
+            self.destroy_ped(ent);
+        }
+        n
     }
 
     fn iter_pool<F: FnMut(usize)>(&self, pool_rva: usize, mut cb: F) {
