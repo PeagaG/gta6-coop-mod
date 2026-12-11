@@ -198,28 +198,8 @@ impl CoopSession {
             None
         };
 
-        let initial_hud = HudSnapshot {
-            active,
-            show_hud: true,
-            show_nametags: true,
-            is_host: true,
-            online: 1,
-            room_max: 4,
-            room_code: cfg.room_code.clone(),
-            player_name: cfg.player_name.clone(),
-            protag_name: "Carregando...".into(),
-            anti_slowmo: cfg.anti_slowmo,
-            shared_slowmo: cfg.shared_slowmo,
-            sync_npcs: cfg.sync_npcs,
-            suppress_pop: cfg.suppress_client_population,
-            revive_enabled: cfg.revive_enabled,
-            toast: Some((
-                "GTA VI Co-op v1.4.0 pronto! [F5] Salas | [Y/F] Carona Natural".into(),
-                Instant::now(),
-            )),
-            ..HudSnapshot::default()
-        };
-        let ui = Some(OverlayUi::start(initial_hud));
+        // Nao inicia `OverlayUi` ainda: aguarda o primeiro frame com `local_player_ped() != 0`
+        // para garantir que o SwapChain D3D12 do emulador ja esta preso na janela real do jogo!
         let rooms_rx = Some(fetch_public_rooms_async(&cfg.relay_addr));
 
         let now = Instant::now();
@@ -227,7 +207,7 @@ impl CoopSession {
             cfg,
             engine: GameEngine::new(game_base, rvas),
             net,
-            ui,
+            ui: None,
             heist: HeistManager::default(),
             roster: None,
             active,
@@ -250,7 +230,7 @@ impl CoopSession {
             sky: None,
             public_rooms: Vec::new(),
             rooms_rx,
-            toast: Some(("GTA VI Co-op v1.4.0 carregado! [F5] Salas".into(), now)),
+            toast: Some(("GTA VI Co-op v1.4.1 carregado! [F5] Salas | [Home] Ocultar HUD".into(), now)),
             gamepad: GamepadTracker::default(),
             f11_prev: false,
             f12_prev: false,
@@ -323,6 +303,31 @@ impl CoopSession {
         } else {
             None
         };
+
+        // Cria o Overlay apenas depois que o mundo do jogo carregou (`local_player_ped != 0`),
+        // garantindo que o SwapChain D3D12 do LarpCity nunca capture a janela do overlay!
+        if self.ui.is_none() && local_opt.is_some() {
+            let initial_hud = HudSnapshot {
+                active: self.active,
+                show_hud: self.show_hud,
+                show_nametags: self.show_nametags,
+                is_host: self.is_host(),
+                online: 1,
+                room_max: 4,
+                room_code: self.cfg.room_code.clone(),
+                player_name: self.cfg.player_name.clone(),
+                protag_name: "Carregando...".into(),
+                anti_slowmo: self.cfg.anti_slowmo,
+                shared_slowmo: self.cfg.shared_slowmo,
+                sync_npcs: self.cfg.sync_npcs,
+                suppress_pop: self.cfg.suppress_client_population,
+                revive_enabled: self.cfg.revive_enabled,
+                toast: self.toast.clone(),
+                ..HudSnapshot::default()
+            };
+            self.ui = Some(OverlayUi::start(initial_hud));
+            log_core(&self.cfg.stuff_dir, "OverlayUi iniciado apos carga do mundo (SwapChain seguro).");
+        }
 
         // Processa lista de salas recebida em segundo plano (GET /salas)
         if let Some(rx) = &self.rooms_rx
@@ -2450,6 +2455,6 @@ impl CoopSession {
         if let Some(ui) = self.ui.take() {
             ui.stop();
         }
-        log_core(&self.cfg.stuff_dir, "coop_core v1.4.0 encerrado com seguranca.");
+        log_core(&self.cfg.stuff_dir, "coop_core v1.4.1 encerrado com seguranca.");
     }
 }

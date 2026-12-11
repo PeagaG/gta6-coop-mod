@@ -37,6 +37,7 @@ const CLEARTYPE_QUALITY: u32 = 5;
 
 const VK_BACK: i32 = 0x08;
 const VK_RETURN: i32 = 0x0D;
+const VK_HOME: i32 = 0x24;
 const VK_LEFT: i32 = 0x25;
 const VK_UP: i32 = 0x26;
 const VK_RIGHT: i32 = 0x27;
@@ -515,13 +516,52 @@ fn draw_text(hdc: *mut c_void, s: &str, l: i32, t: i32, r: i32, b: i32, color: u
 }
 
 fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Arc<AtomicBool>) {
-    let class_name = to_wide("GTA6CoopOverlayWndClassV2");
+    let class_name = to_wide("GTA6CoopOverlayWndClassV3");
     let title = to_wide("GTA6CoopOverlay");
+    // SAFETY: consulta PID do processo atual.
+    let my_pid = unsafe { GetCurrentProcessId() };
 
-    // SAFETY: cria janela Win32 compacta (ZERO WS_EX_LAYERED / ZERO alpha sobre a tela do jogo!).
-    // A janela assume apenas o tamanho exato do painel ativo (pilula HUD ou Menu F5) e fica
-    // totalmente oculta (`SW_HIDE`) quando o jogo nao esta em foco (nunca aparece sobre o CMD!).
-    let (hwnd, tag_hwnds, my_pid) = unsafe {
+    // Protecao definitiva contra o conflito com EnumWindows do LarpCity/VIctory:
+    // NUNCA cria a janela do overlay antes da janela principal real do jogo (>= 640x360)
+    // existir e estar em foco — assim o SwapChain D3D12 nunca se prende na janela do HUD!
+    let mut owner_hwnd: *mut c_void = std::ptr::null_mut();
+    while !stop.load(Ordering::Relaxed) {
+        // SAFETY: verifica se a janela em primeiro plano pertence ao larp.exe e tem tamanho de jogo.
+        let ready = unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() {
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg, &mut fg_pid);
+                if fg_pid == my_pid {
+                    let mut rc = Rect::default();
+                    if GetWindowRect(fg, &mut rc) != 0
+                        && (rc.right - rc.left) >= 640
+                        && (rc.bottom - rc.top) >= 360
+                    {
+                        owner_hwnd = fg;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    if stop.load(Ordering::Relaxed) || owner_hwnd.is_null() {
+        return;
+    }
+
+    // SAFETY: cria janela Win32 compacta vinculada como owned popup da janela real do jogo
+    // (ZERO WS_EX_LAYERED / ZERO alpha sobre a tela do jogo; oculta fora de foco e com [Home]).
+    let (hwnd, tag_hwnds) = unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
@@ -548,7 +588,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             20,
             450,
             56,
-            std::ptr::null_mut(),
+            owner_hwnd,
             std::ptr::null_mut(),
             hinst,
             std::ptr::null_mut(),
@@ -568,7 +608,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                 0,
                 160,
                 24,
-                std::ptr::null_mut(),
+                owner_hwnd,
                 std::ptr::null_mut(),
                 hinst,
                 std::ptr::null_mut(),
@@ -578,22 +618,31 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             }
             *slot = th;
         }
-        (hwnd, tag_hwnds, GetCurrentProcessId())
+        (hwnd, tag_hwnds)
     };
 
     let face = to_wide("Segoe UI");
-    // SAFETY: cria fontes GDI persistentes na thread de UI.
-    let (font_title, font_body, font_small) = unsafe {
-        (
-            CreateFontW(-20, 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr()),
-            CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr()),
-            CreateFontW(-13, 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr()),
-        )
+    let make_fonts = |sc: f32| -> (*mut c_void, *mut c_void, *mut c_void) {
+        let h_title = -(20.0 * sc).round() as i32;
+        let h_body = -(16.0 * sc).round() as i32;
+        let h_small = -(13.0 * sc).round() as i32;
+        // SAFETY: cria fontes GDI proporcionais a resolucao (1080p / 1440p / 4K).
+        unsafe {
+            (
+                CreateFontW(h_title, 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr()),
+                CreateFontW(h_body, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr()),
+                CreateFontW(h_small, 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr()),
+            )
+        }
     };
+    let mut font_scale_q: i32 = 100;
+    let (mut font_title, mut font_body, mut font_small) = make_fonts(1.0);
 
+    let mut overlay_hidden = false;
     let mut menu_open = false;
     let mut tab_idx = 0usize;
     let mut sel_idx = 0usize;
+    let mut home_prev = false;
     let mut f5_prev = false;
     let mut up_prev = false;
     let mut dn_prev = false;
@@ -668,12 +717,24 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             sel_idx = items.len() - 1;
         }
 
-        // Entradas de teclado + Controle Xbox/PS (LB+RB abre/fecha, D-Pad navega, A confirma, B fecha)
+        // Entradas de teclado + Controle Xbox/PS:
+        // [Home] oculta/mostra todo o overlay | [F5] / [LB+RB] abre/fecha o Menu Co-op
         pad.poll();
+        if key_edge(VK_HOME, &mut home_prev) {
+            overlay_hidden = !overlay_hidden;
+            if overlay_hidden {
+                menu_open = false;
+            }
+        }
         let pad_toggle = pad.is_down(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)
             && pad.just_pressed(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER);
         if key_edge(VK_F5, &mut f5_prev) || pad_toggle {
-            menu_open = !menu_open;
+            if overlay_hidden {
+                overlay_hidden = false;
+                menu_open = true;
+            } else {
+                menu_open = !menu_open;
+            }
         }
         if menu_open {
             if key_edge(VK_BACK, &mut bk_prev) || pad.just_pressed(XINPUT_GAMEPAD_B) {
@@ -716,6 +777,24 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
         let gw = grc.right - grc.left;
         let gh = grc.bottom - grc.top;
 
+        // Escala automatica para 1080p (1.0x), 1440p (1.33x) e 4K (2.0x)
+        let sc = (gh as f32 / 1080.0).clamp(1.0, 2.0);
+        let q = (sc * 100.0).round() as i32;
+        if (q - font_scale_q).abs() >= 8 {
+            font_scale_q = q;
+            // SAFETY: substitui fontes GDI ao detectar mudanca de resolucao/DPI.
+            unsafe {
+                DeleteObject(font_title);
+                DeleteObject(font_body);
+                DeleteObject(font_small);
+            }
+            let (ft, fb, fs) = make_fonts(sc);
+            font_title = ft;
+            font_body = fb;
+            font_small = fs;
+        }
+        let s = |px: i32| ((px as f32) * sc).round() as i32;
+
         let toast_active = snap
             .toast
             .as_ref()
@@ -729,50 +808,52 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             HudPill { x: i32, y: i32, w: i32, h: i32 },
         }
 
-        let row_h = 34;
-        let mode = if menu_open {
-            let mw = 470;
-            let mh = 112 + (items.len() as i32 * row_h) + 38;
+        let row_h = s(34);
+        let mode = if overlay_hidden {
+            DrawMode::None
+        } else if menu_open {
+            let mw = s(490).min(gw - s(40));
+            let mh = (s(112) + (items.len() as i32 * row_h) + s(38)).min(gh - s(80));
             DrawMode::Menu {
-                x: grc.left + 28,
-                y: grc.top + 60,
+                x: grc.left + s(28),
+                y: grc.top + s(60),
                 w: mw,
                 h: mh,
             }
         } else if snap.sky_banner.is_some() {
-            let bw = 640.min(gw - 40);
+            let bw = s(640).min(gw - s(40));
             DrawMode::SkyBanner {
                 x: grc.left + (gw - bw) / 2,
-                y: grc.top + 32,
+                y: grc.top + s(32),
                 w: bw,
-                h: 44,
+                h: s(44),
             }
         } else if snap.action_prompt.is_some() {
-            let pw = 540.min(gw - 40);
+            let pw = s(540).min(gw - s(40));
             DrawMode::Pickup {
                 x: grc.left + (gw - pw) / 2,
-                y: grc.top + gh - 140,
+                y: grc.top + gh - s(140),
                 w: pw,
-                h: 42,
+                h: s(42),
             }
         } else if snap.show_hud {
-            let mut ph = 56;
+            let mut ph = s(56);
             if snap.heist_banner.is_some() {
-                ph += 34;
+                ph += s(34);
             }
             if snap.swap_prompt.is_some() {
-                ph += 32;
+                ph += s(32);
             }
             if snap.downed_secs_left.is_some() {
-                ph += 32;
+                ph += s(32);
             }
             if toast_active.is_some() {
-                ph += 30;
+                ph += s(30);
             }
-            let pw = 450;
+            let pw = s(460).min(gw - s(40));
             DrawMode::HudPill {
-                x: grc.right - pw - 20,
-                y: grc.top + 16,
+                x: grc.right - pw - s(20),
+                y: grc.top + s(16),
                 w: pw,
                 h: ph,
             }
@@ -783,9 +864,18 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
         let (wx, wy, ww, wh) = match mode {
             DrawMode::None => {
                 if is_shown {
-                    // SAFETY: nada para desenhar.
+                    // SAFETY: oculta janela principal quando Home desativou o overlay ou nada a desenhar.
                     unsafe { ShowWindow(hwnd, SW_HIDE) };
                     is_shown = false;
+                }
+                if overlay_hidden {
+                    for (i, &th) in tag_hwnds.iter().enumerate() {
+                        if tag_shown[i] && !th.is_null() {
+                            // SAFETY: oculta tambem todos os nametags 3D com Home.
+                            unsafe { ShowWindow(th, SW_HIDE) };
+                            tag_shown[i] = false;
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(25));
                 continue;
@@ -828,25 +918,25 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                     DrawMode::SkyBanner { .. } => {
                         if let Some(sky_msg) = &snap.sky_banner {
                             fill(mdc, 0, 0, ww, wh, rgb(12, 16, 30));
-                            fill(mdc, 0, 0, ww, 3, neon_cyan);
-                            fill(mdc, 0, wh - 3, ww, wh, neon_pink);
+                            fill(mdc, 0, 0, ww, s(3), neon_cyan);
+                            fill(mdc, 0, wh - s(3), ww, wh, neon_pink);
                             SelectObject(mdc, font_body);
-                            draw_text(mdc, sky_msg, 12, 11, ww - 12, wh - 6, neon_cyan, 1);
+                            draw_text(mdc, sky_msg, s(12), s(11), ww - s(12), wh - s(6), neon_cyan, 1);
                         }
                     }
                     DrawMode::Pickup { .. } => {
                         if let Some(act_msg) = &snap.action_prompt {
                             fill(mdc, 0, 0, ww, wh, rgb(14, 24, 34));
-                            fill(mdc, 0, 0, ww, 3, neon_gold);
-                            fill(mdc, 0, wh - 3, ww, wh, neon_cyan);
+                            fill(mdc, 0, 0, ww, s(3), neon_gold);
+                            fill(mdc, 0, wh - s(3), ww, wh, neon_cyan);
                             SelectObject(mdc, font_body);
-                            draw_text(mdc, act_msg, 12, 10, ww - 12, wh - 6, neon_gold, 1);
+                            draw_text(mdc, act_msg, s(12), s(10), ww - s(12), wh - s(6), neon_gold, 1);
                         }
                     }
                     DrawMode::HudPill { .. } => {
                         fill(mdc, 0, 0, ww, wh, bg_dark);
-                        fill(mdc, 0, 0, ww, 3, neon_pink);
-                        fill(mdc, 0, 54, ww, 56, neon_cyan);
+                        fill(mdc, 0, 0, ww, s(3), neon_pink);
+                        fill(mdc, 0, s(54), ww, s(56), neon_cyan);
 
                         let role = if snap.is_host { "HOST" } else { "CLIENTE" };
                         let status = if snap.active { "ONLINE" } else { "SOLO" };
@@ -858,57 +948,56 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                             snap.room_code
                         );
                         let line2 = format!(
-                            "{} ({})  |  SlowMo: {}  |  NPCs: {}  |  [F5] Menu",
+                            "{} ({})  |  NPCs: {}  |  [F5] Menu  |  [Home] Ocultar",
                             snap.protag_name,
                             status,
-                            if snap.anti_slowmo { "OFF" } else { "ON" },
                             snap.npc_count
                         );
                         SelectObject(mdc, font_small);
-                        draw_text(mdc, &line1, 12, 8, ww - 10, 28, neon_cyan, 0);
-                        draw_text(mdc, &line2, 12, 30, ww - 10, 50, txt_white, 0);
+                        draw_text(mdc, &line1, s(12), s(8), ww - s(10), s(28), neon_cyan, 0);
+                        draw_text(mdc, &line2, s(12), s(30), ww - s(10), s(50), txt_white, 0);
 
-                        let mut by = 58;
+                        let mut by = s(58);
                         if let Some(banner) = &snap.heist_banner {
-                            fill(mdc, 0, by, ww, by + 30, rgb(42, 18, 36));
-                            fill(mdc, 0, by, 4, by + 30, neon_pink);
-                            draw_text(mdc, banner, 12, by + 6, ww - 8, by + 28, neon_gold, 0);
-                            by += 32;
+                            fill(mdc, 0, by, ww, by + s(30), rgb(42, 18, 36));
+                            fill(mdc, 0, by, s(4), by + s(30), neon_pink);
+                            draw_text(mdc, banner, s(12), by + s(6), ww - s(8), by + s(28), neon_gold, 0);
+                            by += s(32);
                         }
                         if let Some(prompt) = &snap.swap_prompt {
-                            fill(mdc, 0, by, ww, by + 28, rgb(14, 38, 48));
-                            fill(mdc, 0, by, 4, by + 28, neon_cyan);
-                            draw_text(mdc, prompt, 12, by + 5, ww - 8, by + 26, neon_cyan, 0);
-                            by += 30;
+                            fill(mdc, 0, by, ww, by + s(28), rgb(14, 38, 48));
+                            fill(mdc, 0, by, s(4), by + s(28), neon_cyan);
+                            draw_text(mdc, prompt, s(12), by + s(5), ww - s(8), by + s(26), neon_cyan, 0);
+                            by += s(30);
                         }
                         if let Some(secs) = snap.downed_secs_left {
-                            let msg = format!("CAIDO! Aguardando parceiro reanimar [F11] ({secs}s)");
-                            fill(mdc, 0, by, ww, by + 28, rgb(70, 14, 24));
-                            fill(mdc, 0, by, 4, by + 28, rgb(255, 60, 60));
-                            draw_text(mdc, &msg, 12, by + 5, ww - 8, by + 26, txt_white, 0);
-                            by += 30;
+                            let msg = format!("CAIDO! Aguardando parceiro reanimar [F11/Y] ({secs}s)");
+                            fill(mdc, 0, by, ww, by + s(28), rgb(70, 14, 24));
+                            fill(mdc, 0, by, s(4), by + s(28), rgb(255, 60, 60));
+                            draw_text(mdc, &msg, s(12), by + s(5), ww - s(8), by + s(26), txt_white, 0);
+                            by += s(30);
                         }
                         if let Some((toast_msg, _)) = toast_active {
-                            fill(mdc, 0, by, ww, by + 26, bg_panel);
-                            fill(mdc, 0, by, 4, by + 26, neon_gold);
-                            draw_text(mdc, toast_msg, 12, by + 4, ww - 8, by + 24, txt_white, 0);
+                            fill(mdc, 0, by, ww, by + s(26), bg_panel);
+                            fill(mdc, 0, by, s(4), by + s(26), neon_gold);
+                            draw_text(mdc, toast_msg, s(12), by + s(4), ww - s(8), by + s(24), txt_white, 0);
                         }
                     }
                     DrawMode::Menu { .. } => {
                         fill(mdc, 0, 0, ww, wh, bg_dark);
-                        fill(mdc, 0, 0, ww, 48, rgb(28, 16, 44));
-                        fill(mdc, 0, 0, ww, 3, neon_pink);
-                        fill(mdc, 0, 48, ww, 50, neon_cyan);
-                        fill(mdc, 0, wh - 2, ww, wh, neon_pink);
+                        fill(mdc, 0, 0, ww, s(48), rgb(28, 16, 44));
+                        fill(mdc, 0, 0, ww, s(3), neon_pink);
+                        fill(mdc, 0, s(48), ww, s(50), neon_cyan);
+                        fill(mdc, 0, wh - s(2), ww, wh, neon_pink);
 
                         SelectObject(mdc, font_title);
                         draw_text(
                             mdc,
-                            "GTA VI CO-OP UNIVERSAL  v1.4.0",
-                            14,
-                            12,
-                            ww - 14,
-                            42,
+                            "GTA VI CO-OP UNIVERSAL  v1.4.1",
+                            s(14),
+                            s(12),
+                            ww - s(14),
+                            s(42),
                             txt_white,
                             0,
                         );
@@ -917,24 +1006,24 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         SelectObject(mdc, font_small);
                         for (i, name) in TABS.iter().enumerate() {
                             let tx0 = i as i32 * tab_w;
-                            let ty0 = 52;
+                            let ty0 = s(52);
                             if i == tab_idx {
-                                fill(mdc, tx0 + 2, ty0, tx0 + tab_w - 2, ty0 + 28, rgb(36, 42, 68));
-                                fill(mdc, tx0 + 2, ty0 + 26, tx0 + tab_w - 2, ty0 + 28, neon_cyan);
-                                draw_text(mdc, name, tx0 + 6, ty0 + 6, tx0 + tab_w - 4, ty0 + 25, neon_cyan, 0);
+                                fill(mdc, tx0 + s(2), ty0, tx0 + tab_w - s(2), ty0 + s(28), rgb(36, 42, 68));
+                                fill(mdc, tx0 + s(2), ty0 + s(26), tx0 + tab_w - s(2), ty0 + s(28), neon_cyan);
+                                draw_text(mdc, name, tx0 + s(6), ty0 + s(6), tx0 + tab_w - s(4), ty0 + s(25), neon_cyan, 0);
                             } else {
-                                draw_text(mdc, name, tx0 + 6, ty0 + 6, tx0 + tab_w - 4, ty0 + 25, txt_muted, 0);
+                                draw_text(mdc, name, tx0 + s(6), ty0 + s(6), tx0 + tab_w - s(4), ty0 + s(25), txt_muted, 0);
                             }
                         }
 
                         SelectObject(mdc, font_body);
-                        let list_top = 90;
+                        let list_top = s(90);
                         for (i, it) in items.iter().enumerate() {
                             let ry = list_top + i as i32 * row_h;
                             let selected = i == sel_idx;
                             if selected {
-                                fill(mdc, 8, ry, ww - 8, ry + row_h - 4, rgb(38, 48, 76));
-                                fill(mdc, 8, ry, 12, ry + row_h - 4, neon_pink);
+                                fill(mdc, s(8), ry, ww - s(8), ry + row_h - s(4), rgb(38, 48, 76));
+                                fill(mdc, s(8), ry, s(12), ry + row_h - s(4), neon_pink);
                             }
                             let col_l = if selected { txt_white } else { txt_muted };
                             let col_v = if it.value == "ON" {
@@ -944,19 +1033,19 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                             } else {
                                 neon_gold
                             };
-                            draw_text(mdc, &it.label, 20, ry + 6, ww - 120, ry + row_h - 6, col_l, 0);
-                            draw_text(mdc, &it.value, ww - 115, ry + 6, ww - 14, ry + row_h - 6, col_v, 2);
+                            draw_text(mdc, &it.label, s(20), ry + s(6), ww - s(125), ry + row_h - s(6), col_l, 0);
+                            draw_text(mdc, &it.value, ww - s(120), ry + s(6), ww - s(14), ry + row_h - s(6), col_v, 2);
                         }
 
                         SelectObject(mdc, font_small);
-                        fill(mdc, 0, wh - 32, ww, wh - 2, bg_panel);
+                        fill(mdc, 0, wh - s(32), ww, wh - s(2), bg_panel);
                         draw_text(
                             mdc,
-                            "Setas: Navegar/Abas | Enter: Selecionar | F5/Backspace: Fechar",
-                            14,
-                            wh - 24,
-                            ww - 10,
-                            wh - 6,
+                            "Setas/D-Pad: Navegar | Enter/A: OK | F5: Fechar | Home: Ocultar HUD",
+                            s(14),
+                            wh - s(24),
+                            ww - s(10),
+                            wh - s(6),
                             txt_muted,
                             0,
                         );
@@ -972,17 +1061,17 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             }
         }
 
-        // Renderiza Nametags 3D compactos em cima da cabeca dos amigos (ocultos quando menu aberto ou sky ativo)
-        let allow_tags = snap.show_nametags && !menu_open && snap.sky_banner.is_none();
+        // Renderiza Nametags 3D compactos escalados em cima da cabeca dos amigos
+        let allow_tags = !overlay_hidden && snap.show_nametags && !menu_open && snap.sky_banner.is_none();
         for (i, &th) in tag_hwnds.iter().enumerate() {
             if th.is_null() {
                 continue;
             }
             if allow_tags && let Some(tag) = snap.nametags.get(i) {
-                let tw = ((tag.text.chars().count() as i32) * 8 + 22).clamp(90, 260);
-                let th_px = 24;
+                let tw = s(((tag.text.chars().count() as i32) * 8 + 22).clamp(90, 260));
+                let th_px = s(24);
                 let tx = grc.left + (tag.x_norm * gw as f32) as i32 - tw / 2;
-                let ty = grc.top + (tag.y_norm * gh as f32) as i32 - th_px - 4;
+                let ty = grc.top + (tag.y_norm * gh as f32) as i32 - th_px - s(4);
                 // SAFETY: mini-janela solida compacta exatamente sobre a cabeca do parceiro.
                 unsafe {
                     SetWindowPos(
@@ -1005,10 +1094,10 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         let bg = if tag.downed { rgb(62, 14, 22) } else { rgb(14, 18, 30) };
                         let txt = if tag.downed { rgb(255, 220, 80) } else { rgb(242, 248, 255) };
                         fill(mdc, 0, 0, tw, th_px, bg);
-                        fill(mdc, 0, 0, tw, 2, border);
-                        fill(mdc, 0, th_px - 2, tw, th_px, border);
+                        fill(mdc, 0, 0, tw, s(2), border);
+                        fill(mdc, 0, th_px - s(2), tw, th_px, border);
                         SelectObject(mdc, font_small);
-                        draw_text(mdc, &tag.text, 6, 4, tw - 6, th_px - 3, txt, 1);
+                        draw_text(mdc, &tag.text, s(6), s(4), tw - s(6), th_px - s(3), txt, 1);
                         BitBlt(wdc, 0, 0, tw, th_px, mdc, 0, 0, SRCCOPY);
                         SelectObject(mdc, old_bmp);
                         DeleteObject(bmp);
@@ -1017,7 +1106,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                     }
                 }
             } else if tag_shown[i] {
-                // SAFETY: oculta plaquinha quando amigo saiu da tela ou menu esta aberto.
+                // SAFETY: oculta plaquinha quando amigo saiu da tela, menu esta aberto ou Home ocultou.
                 unsafe { ShowWindow(th, SW_HIDE) };
                 tag_shown[i] = false;
             }
