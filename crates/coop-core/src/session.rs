@@ -23,7 +23,7 @@ use coop_proto::glide::Glide;
 use coop_proto::tracker::{EntityTracker, SlotChange};
 use coop_proto::{
     CoopEvent, EntitySnap, NO_RIDING_SLOT, PlayerState, Protag, Roster, SEAT_DRIVER, SEAT_ON_FOOT,
-    eflags, ekind, pflags, room_key_from_code, speech_cat,
+    eflags, ekind, gait_bits, pflags, room_key_from_code, speech_cat,
 };
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
@@ -222,7 +222,7 @@ impl CoopSession {
             public_rooms: Vec::new(),
             rooms_rx,
             toast: Some((
-                "GTA VI Co-op v1.4.6 (Modo Solo)! [F5] Criar ou Entrar em Sala".into(),
+                "GTA VI Co-op v1.4.7 (Modo Solo)! [F5] Criar ou Entrar em Sala".into(),
                 now,
             )),
             gamepad: GamepadTracker::default(),
@@ -2099,7 +2099,7 @@ impl CoopSession {
             1
         } else {
             0
-        };
+        } | if sc.in_cover { gait_bits::IN_COVER } else { 0 };
 
         let (veh_seat, riding_slot) = if let Some((slot, _, seat)) = self.local_riding {
             if local.veh_ptr != 0 || self.engine.read_ped_vehicle_ptr(local.ped_ptr).is_some() {
@@ -2374,6 +2374,7 @@ impl CoopSession {
                                 walk: None,
                                 aim: None,
                                 crouch: false,
+                                cover_at: None,
                                 jump_seq: peer.jump_seq,
                                 weapon: peer.last_state.weapon_hash,
                                 nametag: Some(tag),
@@ -2448,6 +2449,7 @@ impl CoopSession {
                                 walk: None,
                                 aim: None,
                                 crouch: false,
+                                cover_at: None,
                                 jump_seq: peer.jump_seq,
                                 weapon: peer.last_state.weapon_hash,
                                 nametag: Some(tag),
@@ -2462,24 +2464,40 @@ impl CoopSession {
                     if vel[0].hypot(vel[1]) < 0.1 {
                         vel = peer.last_state.vel;
                     }
-                    let err_3d = self
+                    let (err_3d, cur_h) = self
                         .engine
                         .entity_pos_heading(peer.ped_ptr)
-                        .map(|(cur, _)| dist_sq(cur, pos).sqrt())
-                        .unwrap_or(99.0);
-                    if err_3d > 22.0 {
+                        .map(|(cur, ch)| (dist_sq(cur, pos).sqrt(), ch))
+                        .unwrap_or((99.0, h));
+                    let speed_xy = vel[0].hypot(vel[1]);
+                    let in_cover = (peer.last_state.gait & gait_bits::IN_COVER) != 0;
+                    let dh = (cur_h - h + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                        - std::f32::consts::PI;
+                    if err_3d > 10.0 {
                         self.engine.move_ped(peer.ped_ptr, pos, [0.0; 3], h, true);
+                    } else if speed_xy <= 0.35
+                        && !in_cover
+                        && (err_3d > 0.25 || dh.abs() > 0.45)
+                        && err_3d < 2.5
+                    {
+                        // Parado: encaixa no ponto e na direcao exatos (sem fade, mantem a animacao).
+                        self.engine.move_ped(peer.ped_ptr, pos, [0.0; 3], h, false);
+                    } else if speed_xy > 0.35 && err_3d > 3.0 {
+                        // Andando muito atrasado/adiantado: puxa para a trilha sem parar o passo.
+                        self.engine.move_ped(peer.ped_ptr, pos, vel, h, false);
+                    }
+                    if err_3d > 10.0 {
+                        // Ja teleportado acima; as tarefas recomecam no proximo quadro.
                     } else if script_bridge::is_active() && peer.script_handle != [0, 0] {
-                        let speed_xy = vel[0].hypot(vel[1]);
-                        let moving = speed_xy > 0.35 || err_3d > 0.85;
+                        let moving = speed_xy > 0.35 || err_3d > 2.5;
                         let run_spd = if (peer.last_state.flags & pflags::SPRINTING) != 0
-                            || peer.last_state.gait >= 3
+                            || (peer.last_state.gait & gait_bits::SPEED_MASK) >= 3
                             || speed_xy >= 4.2
                             || err_3d > 5.0
                         {
                             3.0
                         } else if (peer.last_state.flags & pflags::RUNNING) != 0
-                            || peer.last_state.gait == 2
+                            || (peer.last_state.gait & gait_bits::SPEED_MASK) == 2
                             || speed_xy >= 1.9
                             || err_3d > 2.2
                         {
@@ -2502,6 +2520,7 @@ impl CoopSession {
                         let aim_pt = shot_aim.unwrap_or(peer.last_state.aim_target);
                         let aim = (aiming && aim_pt != [0.0; 3]).then_some((pos, aim_pt));
                         let crouch = (peer.last_state.flags & pflags::CROUCHED) != 0;
+                        let cover_at = (in_cover && speed_xy <= 0.6).then_some(pos);
                         let tag = if is_downed {
                             format!("{base_name} [CAIDO - F11/Y] • {dist_m}m")
                         } else {
@@ -2515,6 +2534,7 @@ impl CoopSession {
                                 walk,
                                 aim,
                                 crouch,
+                                cover_at,
                                 jump_seq: peer.jump_seq,
                                 weapon: peer.last_state.weapon_hash,
                                 nametag: Some(tag),
@@ -2593,8 +2613,14 @@ impl CoopSession {
 
             let host_dead = (rep.last_snap.flags & eflags::DEAD) != 0 || rep.last_snap.hp <= 0;
             if host_dead {
-                self.engine.set_ped_health(rep.ped_ptr, 0.0);
-                rep.last_hp = 0.0;
+                // Uma vez so: zerar a vida de um ped ja morto a cada quadro derrubava o jogo.
+                if rep.last_hp != 0.0 {
+                    let (cur, _) = self.engine.ped_health(rep.ped_ptr);
+                    if cur > 0.5 {
+                        self.engine.damage_ped(rep.ped_ptr, cur, 0.0);
+                    }
+                    rep.last_hp = 0.0;
+                }
                 continue;
             }
 
@@ -2670,7 +2696,7 @@ impl CoopSession {
         }
         log_core(
             &self.cfg.stuff_dir,
-            "coop_core v1.4.6 encerrado com seguranca.",
+            "coop_core v1.4.7 encerrado com seguranca.",
         );
     }
 }

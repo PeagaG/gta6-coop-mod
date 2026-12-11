@@ -37,6 +37,14 @@ pub mod pflags {
     pub const HAS_DUFFEL: u16 = 1 << 15;
 }
 
+/// Bits extras no `gait` (os 16 bits de `flags` estao todos em uso).
+pub mod gait_bits {
+    /// Velocidade de passo (0 parado, 1 andar, 2 correr, 3 disparar).
+    pub const SPEED_MASK: u8 = 0x0F;
+    /// Em cobertura (encostado em parede/carro).
+    pub const IN_COVER: u8 = 0x80;
+}
+
 /// Categorias de fala / voz real do motor RAGE 9 (`speech_hash_*`).
 pub mod speech_cat {
     pub const GREET: u8 = 1;

@@ -1216,8 +1216,20 @@ impl GameEngine {
         };
         let (cur, _) = self.ped_health(victim);
         let next = (cur - damage as f32).max(0.0);
-        self.set_ped_health(victim, next);
+        self.damage_ped(victim, cur, next);
         next <= 0.5
+    }
+
+    /// Leva o ped de `cur` a `next` de vida: pela native de dano (morte normal) quando a script
+    /// thread esta ativa; senao direto no componente de vida.
+    pub fn damage_ped(&self, ped: usize, cur: f32, next: f32) {
+        let amount = if next <= 0.5 { cur + 100.0 } else { cur - next };
+        let queued = self.get_script_handle(ped).is_some_and(|h| {
+            crate::script_bridge::queue_ped_damage(h.0, amount.ceil().max(1.0) as i32)
+        });
+        if !queued {
+            self.set_ped_health(ped, next);
+        }
     }
 
     pub fn detect_protag(&self, ped: usize) -> Protag {
@@ -2050,7 +2062,7 @@ impl GameEngine {
         } else {
             (cur - damage as f32).max(0.0)
         };
-        self.set_ped_health(target, next);
+        self.damage_ped(target, cur, next);
         next <= 0.5
     }
 

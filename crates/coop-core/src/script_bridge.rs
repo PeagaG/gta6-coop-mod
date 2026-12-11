@@ -67,6 +67,11 @@ mod nat {
     pub const IS_PED_RUNNING: usize = 0x044c_1430;
     pub const IS_PED_SPRINTING: usize = 0x044c_14b0;
     pub const IS_PED_DUCKING: usize = 0x04bd_0260;
+    /// `_0x2BFDD4D201674F42` (logo apos `IS_PED_IN_COMBAT`): componente do ped `+0x41 & 0x10`.
+    pub const IS_PED_IN_COVER: usize = 0x03cd_4730;
+    pub const GET_PED_BONE_COORDS: usize = 0x04bc_bf70;
+    pub const TASK_PUT_PED_DIRECTLY_INTO_COVER: usize = 0x044c_7cf0;
+    pub const APPLY_DAMAGE_TO_PED: usize = 0x04bd_88b0;
 
     // Camera / Mira / Arma
     pub const GET_CURRENT_PED_WEAPON: usize = 0x04a8_2950;
@@ -106,10 +111,34 @@ mod nat {
 }
 
 const WEAPON_COLLECTIONS: [u32; 28] = [
-    0xAFEF_2A99, 0x8DB3_5C42, 0xADBC_0C67, 0x9D55_58E1, 0x34C4_B39F, 0x8085_641C, 0xF2B9_74F6,
-    0x3B8F_078A, 0x9311_DED4, 0x836B_DE17, 0x6741_638E, 0xA44F_E437, 0x514C_6E15, 0xAD84_84F0,
-    0xF522_A594, 0x1C4D_8EFB, 0x7048_5B49, 0x73AE_481A, 0x4260_2354, 0xA0C8_8F2D, 0xB718_0766,
-    0xD770_8FAD, 0xEDB7_C986, 0x0CA7_21B8, 0xA56B_09F2, 0xF739_D07E, 0x8C64_6009, 0x9311_19C0,
+    0xAFEF_2A99,
+    0x8DB3_5C42,
+    0xADBC_0C67,
+    0x9D55_58E1,
+    0x34C4_B39F,
+    0x8085_641C,
+    0xF2B9_74F6,
+    0x3B8F_078A,
+    0x9311_DED4,
+    0x836B_DE17,
+    0x6741_638E,
+    0xA44F_E437,
+    0x514C_6E15,
+    0xAD84_84F0,
+    0xF522_A594,
+    0x1C4D_8EFB,
+    0x7048_5B49,
+    0x73AE_481A,
+    0x4260_2354,
+    0xA0C8_8F2D,
+    0xB718_0766,
+    0xD770_8FAD,
+    0xEDB7_C986,
+    0x0CA7_21B8,
+    0xA56B_09F2,
+    0xF739_D07E,
+    0x8C64_6009,
+    0x9311_19C0,
 ];
 const LOADOUT_TYPE: u32 = 0x0665_32DD;
 
@@ -163,6 +192,7 @@ pub struct LocalScriptStatus {
     pub frame: i64,
     pub jumping: bool,
     pub crouching: bool,
+    pub in_cover: bool,
     pub running: bool,
     pub sprinting: bool,
     pub swimming: bool,
@@ -192,6 +222,8 @@ pub struct PuppetOrder {
     pub aim: Option<([f32; 3], [f32; 3])>,
     /// Agachado.
     pub crouch: bool,
+    /// Em cobertura neste ponto (posicao do parceiro).
+    pub cover_at: Option<[f32; 3]>,
     /// Contador monotonico de pulos (incrementar para disparar `TASK_JUMP`).
     pub jump_seq: u32,
     /// Arma na mao (0 = desarmado).
@@ -214,6 +246,8 @@ struct PuppetRuntime {
     aim_sent: Option<([f32; 3], [f32; 3])>,
     crouch_prev: bool,
     duck_at: i64,
+    cover_prev: bool,
+    cover_check_at: i64,
     last_jump_seq: u32,
     unarmed: u32,
     applied_weapon: u32,
@@ -253,6 +287,7 @@ static LOCAL_STATUS: Mutex<LocalScriptStatus> = Mutex::new(LocalScriptStatus {
     frame: 0,
     jumping: false,
     crouching: false,
+    in_cover: false,
     running: false,
     sprinting: false,
     swimming: false,
@@ -274,6 +309,9 @@ static WEAPON_CACHE: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 static WORLD_TARGET: Mutex<Option<WorldEnv>> = Mutex::new(None);
 static WORLD_NEXT_FRAME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static NAMETAGS: Mutex<Vec<ProjectedNametag>> = Mutex::new(Vec::new());
+/// Dano pedido pela rede (tiro/explosao do parceiro): aplicado pela native na script thread,
+/// com o evento de dano do jogo (morte e reacao da IA normais, sem zerar a vida na memoria).
+static DAMAGE_QUEUE: Mutex<Vec<([u64; 2], i32)>> = Mutex::new(Vec::new());
 
 thread_local! {
     static REENTRANT: Cell<bool> = const { Cell::new(false) };
@@ -323,6 +361,19 @@ pub fn upsert_puppet_order(ped_ptr: usize, order: PuppetOrder) {
             });
         }
     }
+}
+
+/// Agenda dano real num ped (`APPLY_DAMAGE_TO_PED`) para o proximo quadro de script.
+pub fn queue_ped_damage(handle: [u64; 2], damage: i32) -> bool {
+    if handle == [0, 0] || damage <= 0 || !is_active() {
+        return false;
+    }
+    let mut q = DAMAGE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= 64 {
+        return false;
+    }
+    q.push((handle, damage));
+    true
 }
 
 /// Remove um puppet do gerenciamento da script thread (quando destruido ou desconectado).
@@ -561,7 +612,11 @@ fn aim_point_from_cam(cam: [f32; 3], rot: [f32; 3]) -> Option<[f32; 3]> {
         1.0
     };
     let (pitch, yaw) = (rot[0] * k, rot[2] * k);
-    let dir = [-yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin()];
+    let dir = [
+        -yaw.sin() * pitch.cos(),
+        yaw.cos() * pitch.cos(),
+        pitch.sin(),
+    ];
     let p = [
         cam[0] + dir[0] * 40.0,
         cam[1] + dir[1] * 40.0,
@@ -673,7 +728,7 @@ unsafe fn step_script_frame(base: usize) {
         };
         if g != [0, 0] && native_bool(base, nat::DOES_ENTITY_EXIST, &g) {
             st.jumping = native_bool(base, nat::IS_PED_JUMPING, &g);
-            st.crouching = native_bool(base, nat::IS_PED_DUCKING, &g);
+            st.in_cover = native_bool(base, nat::IS_PED_IN_COVER, &g);
             st.running = native_bool(base, nat::IS_PED_RUNNING, &g);
             st.sprinting = native_bool(base, nat::IS_PED_SPRINTING, &g);
             st.swimming = native_bool(base, nat::IS_PED_SWIMMING, &g);
@@ -682,6 +737,17 @@ unsafe fn step_script_frame(base: usize) {
             st.ragdoll = native_bool(base, nat::IS_PED_RAGDOLL, &g);
             st.shooting = native_bool(base, nat::IS_PED_SHOOTING, &g);
             st.dead = native_bool(base, nat::IS_ENTITY_DEAD, &g);
+            // O agachar do jogador nao e `TASK_DUCK` (`IS_PED_DUCKING` so ve a tarefa): mede a
+            // altura da cabeca sobre a raiz do ped contra a referencia em pe.
+            let free = !(st.jumping
+                || st.falling
+                || st.ragdoll
+                || st.swimming
+                || st.climbing
+                || st.dead
+                || st.in_cover);
+            st.crouching =
+                native_bool(base, nat::IS_PED_DUCKING, &g) || (free && head_lowered(base, g));
 
             let mut wep_out = Cells([0; 16]);
             if native_bool(
@@ -708,6 +774,23 @@ unsafe fn step_script_frame(base: usize) {
                 }
             }
         }
+        let pending: Vec<([u64; 2], i32)> = DAMAGE_QUEUE
+            .try_lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for (h, dmg) in pending {
+            let hg = [h[0], h[1]];
+            if native_bool(base, nat::DOES_ENTITY_EXIST, &hg)
+                && !native_bool(base, nat::IS_ENTITY_DEAD, &hg)
+            {
+                call_native(
+                    base,
+                    nat::APPLY_DAMAGE_TO_PED,
+                    &[h[0], h[1], u64::from(dmg as u32), 0, g[0], g[1], 0, 0],
+                );
+            }
+        }
+
         st.screen_busy = native_bool(base, nat::IS_SCREEN_FADED_OUT, &[])
             || native_bool(base, nat::IS_SCREEN_FADING_OUT, &[])
             || native_bool(base, nat::GET_IS_LOADING_SCREEN_ACTIVE, &[])
@@ -744,10 +827,7 @@ unsafe fn step_script_frame(base: usize) {
         }
 
         // Sincronia nativa de clima/hora no Cliente (no max 1x/segundo e nunca em cutscene!)
-        if !st.screen_busy
-            && !st.in_cutscene
-            && frame >= WORLD_NEXT_FRAME.load(Ordering::Relaxed)
-        {
+        if !st.screen_busy && !st.in_cutscene && frame >= WORLD_NEXT_FRAME.load(Ordering::Relaxed) {
             WORLD_NEXT_FRAME.store(frame + 60, Ordering::Relaxed);
             if let Some(target) = WORLD_TARGET.try_lock().ok().and_then(|t| *t)
                 && let Some(mine) = st.env
@@ -808,7 +888,11 @@ unsafe fn step_script_frame(base: usize) {
                 && let Some(label) = &rt.order.nametag
                 && !label.is_empty()
             {
-                let pos = cells_vec3(&call_native(base, nat::GET_ENTITY_COORDS, &[pg[0], pg[1], 1]));
+                let pos = cells_vec3(&call_native(
+                    base,
+                    nat::GET_ENTITY_COORDS,
+                    &[pg[0], pg[1], 1],
+                ));
                 if pos.iter().all(|v| v.is_finite()) {
                     let head = vec3_cells([pos[0], pos[1], pos[2] + 1.15]);
                     let mut sx = [0u64; 2];
@@ -841,7 +925,11 @@ unsafe fn step_script_frame(base: usize) {
             }
             if frame >= rt.protect_at {
                 rt.protect_at = frame + 120;
-                call_native(base, nat::SET_ENTITY_AS_MISSION_ENTITY, &[pg[0], pg[1], 1, 1]);
+                call_native(
+                    base,
+                    nat::SET_ENTITY_AS_MISSION_ENTITY,
+                    &[pg[0], pg[1], 1, 1],
+                );
                 call_native(base, nat::SET_ENTITY_INVINCIBLE, &[pg[0], pg[1], 1]);
                 call_native(base, nat::SET_ENTITY_CAN_BE_DAMAGED, &[pg[0], pg[1], 0]);
                 call_native(base, nat::SET_PED_CAN_RAGDOLL, &[pg[0], pg[1], 0]);
@@ -867,12 +955,17 @@ unsafe fn step_script_frame(base: usize) {
                 rt.walk_sent = None;
                 rt.aim_sent = None;
                 rt.crouch_prev = false;
+                rt.cover_prev = false;
                 continue;
             }
             if frame >= rt.flee_at {
                 rt.flee_at = frame + 12;
                 if native_bool(base, nat::IS_PED_FLEEING, &pg) {
-                    call_native(base, nat::CLEAR_PED_TASKS_IMMEDIATELY, &[pg[0], pg[1], 0, 0]);
+                    call_native(
+                        base,
+                        nat::CLEAR_PED_TASKS_IMMEDIATELY,
+                        &[pg[0], pg[1], 0, 0],
+                    );
                     call_native(base, nat::SET_PED_FLEE_ATTRIBUTES, &[pg[0], pg[1], 0, 0]);
                     call_native(
                         base,
@@ -896,8 +989,46 @@ unsafe fn step_script_frame(base: usize) {
                 rt.walk_sent = None;
             }
 
-            // Agachar (`TASK_DUCK`) vs Levantar
-            let want_crouch = rt.order.crouch && rt.order.aim.is_none();
+            // Cobertura (`TASK_PUT_PED_DIRECTLY_INTO_COVER` no ponto do parceiro)
+            if let Some(cp) = rt.order.cover_at {
+                if !rt.cover_prev
+                    || (frame >= rt.cover_check_at && !native_bool(base, nat::IS_PED_IN_COVER, &pg))
+                {
+                    rt.cover_check_at = frame + 120;
+                    let c = vec3_cells(cp);
+                    call_native(
+                        base,
+                        nat::TASK_PUT_PED_DIRECTLY_INTO_COVER,
+                        &[
+                            pg[0],
+                            pg[1],
+                            c[0],
+                            c[1],
+                            u64::from((-1i32) as u32),
+                            1,
+                            u64::from(0.25f32.to_bits()),
+                            0,
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                        ],
+                    );
+                }
+                rt.cover_prev = true;
+                rt.crouch_prev = false;
+                rt.walk_sent = None;
+                rt.aim_sent = None;
+                continue;
+            } else if rt.cover_prev {
+                rt.cover_prev = false;
+                call_native(base, nat::TASK_STAND_STILL, &[pg[0], pg[1], 100]);
+                rt.walk_sent = None;
+            }
+
+            // Agachar parado (`TASK_DUCK`) vs Levantar; agachado andando segue o passo.
+            let want_crouch = rt.order.crouch && rt.order.aim.is_none() && rt.order.walk.is_none();
             if want_crouch {
                 if !rt.crouch_prev || frame >= rt.duck_at {
                     rt.duck_at = frame + 90;
@@ -917,9 +1048,9 @@ unsafe fn step_script_frame(base: usize) {
 
             // Mirar andando (`TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD`)
             if let Some((go, at)) = rt.order.aim {
-                let moved = rt.aim_sent.is_none_or(|(g0, a0)| {
-                    dist3(g0, go) > 1.0 || dist3(a0, at) > 2.2
-                });
+                let moved = rt
+                    .aim_sent
+                    .is_none_or(|(g0, a0)| dist3(g0, go) > 1.0 || dist3(a0, at) > 2.2);
                 if frame >= rt.aim_at && (moved || frame >= rt.aim_at + 45) {
                     rt.aim_at = frame + 12;
                     rt.aim_sent = Some((go, at));
@@ -995,6 +1126,54 @@ unsafe fn step_script_frame(base: usize) {
     }
 }
 
+thread_local! {
+    /// Osso da cabeca que respondeu (0 = ainda nao achado) e altura de referencia em pe.
+    static HEAD_BONE: Cell<u64> = const { Cell::new(0) };
+    static HEAD_REF: Cell<f32> = const { Cell::new(0.0) };
+}
+
+/// `true` se a cabeca esta bem abaixo da altura em pe (agachado / furtivo).
+unsafe fn head_lowered(base: usize, g: [u64; 2]) -> bool {
+    // SAFETY: script thread; `GET_PED_BONE_COORDS(ped, osso, offset)` e `GET_ENTITY_COORDS`.
+    unsafe {
+        let root = cells_vec3(&call_native(base, nat::GET_ENTITY_COORDS, &[g[0], g[1], 1]));
+        let bone_dz = |id: u64| {
+            let z = vec3_cells([0.0; 3]);
+            let b = cells_vec3(&call_native(
+                base,
+                nat::GET_PED_BONE_COORDS,
+                &[g[0], g[1], id, z[0], z[1]],
+            ));
+            let d = dist3(b, root);
+            (b.iter().all(|v| v.is_finite()) && (0.15..1.4).contains(&d)).then(|| b[2] - root[2])
+        };
+        let mut bone = HEAD_BONE.with(Cell::get);
+        if bone == 0 {
+            // SKEL_Head do RAGE (GTA V / RDR2).
+            bone = [31086u64, 21030]
+                .into_iter()
+                .find(|&id| bone_dz(id).is_some())
+                .unwrap_or(u64::MAX);
+            HEAD_BONE.with(|c| c.set(bone));
+        }
+        if bone == u64::MAX {
+            return false;
+        }
+        let Some(dz) = bone_dz(bone) else {
+            return false;
+        };
+        let mut r = HEAD_REF.with(Cell::get);
+        if r == 0.0 || dz > r {
+            r = dz;
+        } else if dz > r - 0.12 {
+            // Em pe: acompanha devagar (troca de roupa/personagem muda a altura).
+            r = r * 0.995 + dz * 0.005;
+        }
+        HEAD_REF.with(|c| c.set(r));
+        dz < r - 0.28
+    }
+}
+
 unsafe fn step_puppet_weapon(base: usize, rt: &mut PuppetRuntime, pg: [u64; 2], frame: i64) {
     // SAFETY: chamado na script thread com entidade ja validada por `DOES_ENTITY_EXIST`.
     unsafe {
@@ -1010,7 +1189,11 @@ unsafe fn step_puppet_weapon(base: usize, rt: &mut PuppetRuntime, pg: [u64; 2], 
             return;
         }
         let has = target == rt.unarmed
-            || native_bool(base, nat::HAS_PED_GOT_WEAPON, &[pg[0], pg[1], u64::from(target), 0, 0]);
+            || native_bool(
+                base,
+                nat::HAS_PED_GOT_WEAPON,
+                &[pg[0], pg[1], u64::from(target), 0, 0],
+            );
         if has {
             call_native(
                 base,
