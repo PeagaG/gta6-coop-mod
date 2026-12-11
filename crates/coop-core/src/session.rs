@@ -18,7 +18,7 @@ use coop_proto::{
     CoopEvent, EntitySnap, PlayerState, Protag, Roster, eflags, ekind, pflags, room_key_from_code,
     speech_cat,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -27,8 +27,13 @@ const VK_CONTROL: i32 = 0x11;
 const VK_PRIOR: i32 = 0x21; // PageUp: Xingar / Insultar (NPC responde!)
 const VK_NEXT: i32 = 0x22; // PageDown: Cumprimentar / Falar (NPC responde!)
 const VK_END: i32 = 0x23;
+const VK_E: i32 = 0x45; // E: Pegar bolsa/espolio/joia sincronizada no chao
 const VK_F11: i32 = 0x7A;
 const VK_F12: i32 = 0x7B;
+
+const ITEM_BAG_OF_CASH: u32 = 0x0c46_4432;
+const ITEM_JEWELRY: u32 = 0x961e_de90;
+const OBJECT_SCAN_INTERVAL: Duration = Duration::from_millis(200);
 
 const PLAYER_SEND_INTERVAL: Duration = Duration::from_millis(50); // 20 Hz
 const ENTITY_SEND_INTERVAL: Duration = Duration::from_millis(166); // 6 Hz
@@ -63,10 +68,27 @@ struct RemotePeer {
     script_handle: [u64; 2],
     equipped_weapon: u32,
     applied_outfit: u32,
+    applied_duffel: bool,
     jump_seq: u32,
     prev_jumping: bool,
     loco: Option<LocoState>,
     last_seen: Instant,
+}
+
+struct OwnedDrop {
+    ptr: usize,
+    last_pos: [f32; 3],
+}
+
+struct RemoteDrop {
+    ptr: usize,
+    model_hash64: u64,
+    item_hash: u32,
+    cash_value: u32,
+    pos: [f32; 3],
+    heading: f32,
+    spawn_requested: bool,
+    attach_tries: u8,
 }
 
 struct ReplicatedNpc {
@@ -109,6 +131,14 @@ pub struct CoopSession {
     end_prev: bool,
     pgup_prev: bool,
     pgdn_prev: bool,
+    e_prev: bool,
+    local_has_duffel: bool,
+    next_drop_id: u32,
+    last_obj_scan: Instant,
+    baseline_objects: HashSet<usize>,
+    baseline_origin: Option<[f32; 3]>,
+    owned_drops: HashMap<u32, OwnedDrop>,
+    remote_drops: HashMap<u32, RemoteDrop>,
     was_local_speaking: bool,
     last_speech_sent: Instant,
     pending_speech_reply: Option<(usize, u8, Instant)>,
@@ -162,7 +192,7 @@ impl CoopSession {
             sync_npcs: cfg.sync_npcs,
             suppress_pop: cfg.suppress_client_population,
             revive_enabled: cfg.revive_enabled,
-            toast: Some(("GTA VI Co-op v1.2.0 pronto! Aperte [F5] para Criar ou Entrar em uma Sala.".into(), Instant::now())),
+            toast: Some(("GTA VI Co-op v1.3.0 pronto! Aperte [F5] para Criar ou Entrar em uma Sala.".into(), Instant::now())),
             ..HudSnapshot::default()
         };
         let ui = Some(OverlayUi::start(initial_hud));
@@ -194,12 +224,20 @@ impl CoopSession {
             sky: None,
             public_rooms: Vec::new(),
             rooms_rx,
-            toast: Some(("GTA VI Co-op v1.2.0 carregado! [F5] Salas".into(), now)),
+            toast: Some(("GTA VI Co-op v1.3.0 carregado! [F5] Salas".into(), now)),
             f11_prev: false,
             f12_prev: false,
             end_prev: false,
             pgup_prev: false,
             pgdn_prev: false,
+            e_prev: false,
+            local_has_duffel: false,
+            next_drop_id: 1,
+            last_obj_scan: now - OBJECT_SCAN_INTERVAL,
+            baseline_objects: HashSet::new(),
+            baseline_origin: None,
+            owned_drops: HashMap::new(),
+            remote_drops: HashMap::new(),
             was_local_speaking: false,
             last_speech_sent: now - Duration::from_secs(5),
             pending_speech_reply: None,
@@ -327,9 +365,10 @@ impl CoopSession {
         // 4. Sistema de Revive
         self.step_revive(now, &local);
 
-        // 5. Atalhos rapidos de teclado e deteccao automatica de fala/xingamento
+        // 5. Atalhos rapidos de teclado, deteccao automatica de fala e bolsas/espolios no chao
         self.step_hotkeys(now, &local);
         self.step_speech_sync(now, &local);
+        self.step_world_drops(now, &local);
 
         // 6. Animacao Cinematografica no Ceu ao entrar em uma sala (Zoom Out -> Voo -> Zoom In)
         if let Some(sky) = &mut self.sky {
@@ -412,6 +451,12 @@ impl CoopSession {
                 self.engine.destroy_vehicle(peer.veh_ptr);
             }
         }
+        for (_, drop) in self.remote_drops.drain() {
+            if drop.ptr != 0 {
+                self.engine.destroy_object(drop.ptr);
+            }
+        }
+        self.owned_drops.clear();
         self.roster = None;
         self.last_host_heard = None;
         self.applied_join_setup = false;
@@ -675,6 +720,26 @@ impl CoopSession {
                         self.trigger_local_speech(now, l, cat);
                     }
                 }
+                UiAction::ToggleDuffelBag => {
+                    if let Some(l) = local {
+                        self.local_has_duffel = !self.local_has_duffel;
+                        let _ = self.engine.set_ped_duffel_bag(l.ped_ptr, self.local_has_duffel);
+                        self.set_toast(format!(
+                            "Bolsa de Assalto nas costas: {}",
+                            if self.local_has_duffel { "EQUIPADA" } else { "REMOVIDA" }
+                        ));
+                    }
+                }
+                UiAction::DropCashBag => {
+                    if let Some(l) = local {
+                        self.drop_shared_loot(l, ITEM_BAG_OF_CASH, 5000, "Bolsa de Dinheiro ($5.000)");
+                    }
+                }
+                UiAction::DropJewelryLoot => {
+                    if let Some(l) = local {
+                        self.drop_shared_loot(l, ITEM_JEWELRY, 2500, "Espolio de Joias/Ouro ($2.500)");
+                    }
+                }
             }
         }
     }
@@ -701,6 +766,7 @@ impl CoopSession {
         st.sync_npcs = self.cfg.sync_npcs;
         st.suppress_pop = self.cfg.suppress_client_population;
         st.revive_enabled = self.cfg.revive_enabled;
+        st.has_duffel = self.local_has_duffel;
         st.npc_count = self.npc_slots.len();
         st.public_rooms = self
             .public_rooms
@@ -716,6 +782,7 @@ impl CoopSession {
             })
             .collect();
         st.sky_banner = self.sky.as_ref().map(SkyTransition::banner_text);
+        st.pickup_prompt = local.and_then(|l| self.nearest_pickup_prompt(l.pos));
         st.downed_secs_left = self.downed_since.map(|t| {
             REVIVE_BLEEDOUT
                 .saturating_sub(t.elapsed())
@@ -851,6 +918,7 @@ impl CoopSession {
                             script_handle: [0, 0],
                             equipped_weapon: 0,
                             applied_outfit: 0,
+                            applied_duffel: false,
                             jump_seq: 0,
                             prev_jumping: false,
                             loco: None,
@@ -1038,6 +1106,242 @@ impl CoopSession {
         self.was_local_speaking = speaking;
     }
 
+    fn alloc_drop_id(&mut self) -> u32 {
+        let id = ((self.my_slot() as u32) << 24) | (self.next_drop_id & 0x00FF_FFFF);
+        self.next_drop_id = self.next_drop_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn nearest_pickup_prompt(&self, pos: [f32; 3]) -> Option<String> {
+        let mut best: Option<(&RemoteDrop, f32)> = None;
+        for d in self.remote_drops.values() {
+            let d2 = dist_sq(pos, d.pos);
+            if d2 <= 2.8 * 2.8 && best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((d, d2));
+            }
+        }
+        best.map(|(d, _)| {
+            let kind = match d.item_hash {
+                ITEM_BAG_OF_CASH => "Bolsa de Dinheiro",
+                ITEM_JEWELRY => "Espolio de Joias/Ouro",
+                _ => "Objeto / Espolio do Parceiro",
+            };
+            if d.cash_value > 0 {
+                format!("[E] Pegar {kind} (+${})", d.cash_value)
+            } else {
+                format!("[E] Pegar {kind}")
+            }
+        })
+    }
+
+    /// Joga manualmente uma bolsa de dinheiro ou espolio de joias na frente do jogador
+    /// para dividir o lucro com o parceiro (aparece no chao dele e pode ser coletado com [E]).
+    fn drop_shared_loot(
+        &mut self,
+        local: &LocalSnapshot,
+        item_hash: u32,
+        cash_value: u32,
+        label: &str,
+    ) {
+        let (s, c) = local.heading.sin_cos();
+        let drop_pos = [
+            local.pos[0] - s * 1.3,
+            local.pos[1] + c * 1.3,
+            local.pos[2] - 0.35,
+        ];
+        let drop_id = self.alloc_drop_id();
+        // Usa o primeiro modelo de objeto pequeno/bolsa disponivel perto, se existir, ou 0 (marcador HUD + pickup [E])
+        let model_hash64 = self
+            .engine
+            .scan_objects_near(local.pos, 8.0)
+            .into_iter()
+            .find(|(ptr, _, _, _)| !self.remote_drops.values().any(|r| r.ptr == *ptr))
+            .map(|(_, m, _, _)| m)
+            .unwrap_or(0);
+        if model_hash64 != 0 {
+            let _ = self.engine.spawn_object_direct(model_hash64, drop_pos, true);
+        }
+        self.owned_drops.insert(
+            drop_id,
+            OwnedDrop {
+                ptr: 0,
+                last_pos: drop_pos,
+            },
+        );
+        if let Some(net) = &self.net {
+            let _ = net.tx.send(NetOut::Event(CoopEvent::ObjectDrop {
+                sender_slot: self.my_slot(),
+                drop_id,
+                model_hash64,
+                item_hash,
+                cash_value,
+                pos: drop_pos,
+                heading: local.heading,
+            }));
+        }
+        self.set_toast(format!("{label} jogado no chao! Seu amigo ja pode pegar com [E]."));
+    }
+
+    /// Sincroniza automaticamente qualquer bolsa, arma, joia ou espolio que o jogador dropar no chao
+    /// (`object_pool: 0x0abb_e2e8`), replica no chao do amigo e processa coleta com [E].
+    fn step_world_drops(&mut self, now: Instant, local: &LocalSnapshot) {
+        // 1. Coleta interativa com [E] perto de qualquer bolsa/espolio dropado pelo parceiro
+        if key_pressed(VK_E, &mut self.e_prev) {
+            let nearest = self
+                .remote_drops
+                .iter()
+                .filter_map(|(&id, d)| {
+                    let d2 = dist_sq(local.pos, d.pos);
+                    (d2 <= 2.8 * 2.8).then_some((id, d2))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id);
+
+            if let Some(drop_id) = nearest
+                && let Some(drop) = self.remote_drops.remove(&drop_id)
+            {
+                if drop.ptr != 0 {
+                    self.engine.destroy_object(drop.ptr);
+                }
+                if drop.cash_value > 0 {
+                    let _ = self.engine.give_cash(local.ped_ptr, i64::from(drop.cash_value));
+                }
+                if drop.item_hash != 0 {
+                    let _ = self
+                        .engine
+                        .give_inventory_item_or_cash(local.ped_ptr, drop.item_hash, 1);
+                }
+                if let Some(net) = &self.net {
+                    let _ = net.tx.send(NetOut::Event(CoopEvent::ObjectPickup {
+                        sender_slot: self.my_slot(),
+                        drop_id,
+                    }));
+                }
+                if drop.cash_value > 0 {
+                    self.set_toast(format!("Voce pegou o espolio do chao (+${})!", drop.cash_value));
+                } else {
+                    self.set_toast("Voce pegou o objeto/bolsa do chao!");
+                }
+            }
+        }
+
+        // 2. Spawna/localiza objetos remotos pendentes no `object_pool`
+        let existing_ptrs: Vec<usize> = self
+            .baseline_objects
+            .iter()
+            .copied()
+            .chain(self.owned_drops.values().map(|o| o.ptr))
+            .chain(self.remote_drops.values().map(|r| r.ptr))
+            .filter(|&p| p != 0)
+            .collect();
+
+        for r in self.remote_drops.values_mut() {
+            if r.model_hash64 == 0 {
+                continue;
+            }
+            if !r.spawn_requested {
+                r.spawn_requested = self.engine.spawn_object_direct(r.model_hash64, r.pos, true);
+            } else if r.ptr == 0 && r.attach_tries < 30 {
+                r.attach_tries += 1;
+                if let Some(found) =
+                    self.engine
+                        .find_new_object_by_hash(r.model_hash64, r.pos, &existing_ptrs)
+                {
+                    r.ptr = found;
+                    self.engine.move_object(found, r.pos, r.heading);
+                }
+            }
+        }
+
+        // 3. Varre `object_pool` a cada 200 ms para detectar bolsas/espolios novos dropados perto de voce
+        if now.duration_since(self.last_obj_scan) < OBJECT_SCAN_INTERVAL {
+            return;
+        }
+        self.last_obj_scan = now;
+
+        // Se e a 1a varredura ou o jogador viajou longe (> 35m), atualiza baseline para ignorar cenario estatico
+        let moved_far = self
+            .baseline_origin
+            .is_none_or(|orig| dist_sq(orig, local.pos) > 35.0 * 35.0);
+        if moved_far {
+            self.baseline_objects.clear();
+            for (ptr, _, _, _) in self.engine.scan_objects_near(local.pos, 90.0) {
+                self.baseline_objects.insert(ptr);
+            }
+            self.baseline_origin = Some(local.pos);
+            return;
+        }
+
+        // Acompanha objetos que voce mesmo dropou (movimento ou coleta pelo proprio jogo)
+        let my_slot = self.my_slot();
+        let mut removed_owned = Vec::new();
+        for (&id, od) in &mut self.owned_drops {
+            if od.ptr == 0 {
+                continue;
+            }
+            if !self.engine.is_object_live(od.ptr) {
+                removed_owned.push(id);
+                continue;
+            }
+            if let Some((p, h)) = self.engine.entity_pos_heading(od.ptr)
+                && dist_sq(p, od.last_pos) > 0.25 * 0.25
+            {
+                od.last_pos = p;
+                if let Some(net) = &self.net {
+                    let _ = net.tx.send(NetOut::Event(CoopEvent::ObjectMove {
+                        sender_slot: my_slot,
+                        drop_id: id,
+                        pos: p,
+                        heading: h,
+                    }));
+                }
+            }
+        }
+        for id in removed_owned {
+            self.owned_drops.remove(&id);
+            if let Some(net) = &self.net {
+                let _ = net.tx.send(NetOut::Event(CoopEvent::ObjectPickup {
+                    sender_slot: self.my_slot(),
+                    drop_id: id,
+                }));
+            }
+        }
+
+        // Detecta objetos NOVOS que apareceram dentro de 4.5 m de voce (bolsas, armas, joias dropadas!)
+        if self.peers.is_empty() || self.owned_drops.len() >= 16 {
+            return;
+        }
+        let near = self.engine.scan_objects_near(local.pos, 4.5);
+        for (ptr, model_hash64, pos, heading) in near {
+            if self.baseline_objects.contains(&ptr)
+                || self.owned_drops.values().any(|o| o.ptr == ptr)
+                || self.remote_drops.values().any(|r| r.ptr == ptr)
+            {
+                continue;
+            }
+            self.baseline_objects.insert(ptr);
+            let drop_id = self.alloc_drop_id();
+            self.owned_drops.insert(
+                drop_id,
+                OwnedDrop {
+                    ptr,
+                    last_pos: pos,
+                },
+            );
+            if let Some(net) = &self.net {
+                let _ = net.tx.send(NetOut::Event(CoopEvent::ObjectDrop {
+                    sender_slot: self.my_slot(),
+                    drop_id,
+                    model_hash64,
+                    item_hash: 0,
+                    cash_value: 0,
+                    pos,
+                    heading,
+                }));
+            }
+        }
+    }
+
     fn handle_event(&mut self, now: Instant, local: &LocalSnapshot, ev: CoopEvent) {
         match ev {
             CoopEvent::Revive { target_slot, .. } if target_slot == self.my_slot() => {
@@ -1136,6 +1440,65 @@ impl CoopSession {
                     }
                 }
             }
+            CoopEvent::ObjectDrop {
+                sender_slot,
+                drop_id,
+                model_hash64,
+                item_hash,
+                cash_value,
+                pos,
+                heading,
+            } if sender_slot != self.my_slot() => {
+                if let Some(old) = self.remote_drops.remove(&drop_id)
+                    && old.ptr != 0
+                {
+                    self.engine.destroy_object(old.ptr);
+                }
+                self.remote_drops.insert(
+                    drop_id,
+                    RemoteDrop {
+                        ptr: 0,
+                        model_hash64,
+                        item_hash,
+                        cash_value,
+                        pos,
+                        heading,
+                        spawn_requested: false,
+                        attach_tries: 0,
+                    },
+                );
+                if cash_value > 0 {
+                    self.set_toast(format!(
+                        "Parceiro jogou espolio no chao (+${cash_value})! Chegue perto e aperte [E]."
+                    ));
+                }
+            }
+            CoopEvent::ObjectMove {
+                drop_id,
+                pos,
+                heading,
+                ..
+            } => {
+                if let Some(r) = self.remote_drops.get_mut(&drop_id) {
+                    r.pos = pos;
+                    r.heading = heading;
+                    if r.ptr != 0 {
+                        self.engine.move_object(r.ptr, pos, heading);
+                    }
+                }
+            }
+            CoopEvent::ObjectPickup { drop_id, .. } => {
+                if let Some(r) = self.remote_drops.remove(&drop_id)
+                    && r.ptr != 0
+                {
+                    self.engine.destroy_object(r.ptr);
+                }
+                if let Some(o) = self.owned_drops.remove(&drop_id)
+                    && o.ptr != 0
+                {
+                    self.engine.destroy_object(o.ptr);
+                }
+            }
             _ => {}
         }
     }
@@ -1188,6 +1551,9 @@ impl CoopSession {
         }
         if self.cfg.shared_slowmo {
             flags |= pflags::SLOWMO_SHARED;
+        }
+        if self.local_has_duffel {
+            flags |= pflags::HAS_DUFFEL;
         }
 
         let outfit_hash = self.engine.read_ped_outfit_hash(local.ped_ptr);
@@ -1341,6 +1707,11 @@ impl CoopSession {
                     self.engine
                         .give_and_equip_weapon(peer.ped_ptr, peer.last_state.weapon_hash);
                     peer.equipped_weapon = peer.last_state.weapon_hash;
+                }
+                let want_duffel = (peer.last_state.flags & pflags::HAS_DUFFEL) != 0;
+                if want_duffel != peer.applied_duffel {
+                    let _ = self.engine.set_ped_duffel_bag(peer.ped_ptr, want_duffel);
+                    peer.applied_duffel = want_duffel;
                 }
 
                 let is_jumping = (peer.last_state.flags & pflags::JUMPING) != 0;
@@ -1543,6 +1914,6 @@ impl CoopSession {
         if let Some(ui) = self.ui.take() {
             ui.stop();
         }
-        log_core(&self.cfg.stuff_dir, "coop_core v1.2.0 encerrado com seguranca.");
+        log_core(&self.cfg.stuff_dir, "coop_core v1.3.0 encerrado com seguranca.");
     }
 }

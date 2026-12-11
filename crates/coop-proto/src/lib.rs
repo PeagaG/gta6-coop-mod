@@ -34,6 +34,7 @@ pub mod pflags {
     pub const SPRINTING: u16 = 1 << 12;
     pub const SWIMMING: u16 = 1 << 13;
     pub const CLIMBING: u16 = 1 << 14;
+    pub const HAS_DUFFEL: u16 = 1 << 15;
 }
 
 /// Categorias de fala / voz real do motor RAGE 9 (`speech_hash_*`).
@@ -432,6 +433,25 @@ pub enum CoopEvent {
         category: u8,
         pos: [f32; 3],
     },
+    ObjectDrop {
+        sender_slot: u8,
+        drop_id: u32,
+        model_hash64: u64,
+        item_hash: u32,
+        cash_value: u32,
+        pos: [f32; 3],
+        heading: f32,
+    },
+    ObjectMove {
+        sender_slot: u8,
+        drop_id: u32,
+        pos: [f32; 3],
+        heading: f32,
+    },
+    ObjectPickup {
+        sender_slot: u8,
+        drop_id: u32,
+    },
 }
 
 impl CoopEvent {
@@ -567,6 +587,51 @@ impl CoopEvent {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
             }
+            Self::ObjectDrop {
+                sender_slot,
+                drop_id,
+                model_hash64,
+                item_hash,
+                cash_value,
+                pos,
+                heading,
+            } => {
+                b.push(11);
+                b.push(sender_slot);
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&drop_id.to_le_bytes());
+                b.extend_from_slice(&model_hash64.to_le_bytes());
+                b.extend_from_slice(&item_hash.to_le_bytes());
+                b.extend_from_slice(&cash_value.to_le_bytes());
+                for v in pos {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.extend_from_slice(&heading.to_le_bytes());
+            }
+            Self::ObjectMove {
+                sender_slot,
+                drop_id,
+                pos,
+                heading,
+            } => {
+                b.push(12);
+                b.push(sender_slot);
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&drop_id.to_le_bytes());
+                for v in pos {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.extend_from_slice(&heading.to_le_bytes());
+            }
+            Self::ObjectPickup {
+                sender_slot,
+                drop_id,
+            } => {
+                b.push(13);
+                b.push(sender_slot);
+                b.extend_from_slice(&0u16.to_le_bytes());
+                b.extend_from_slice(&drop_id.to_le_bytes());
+            }
         }
         b
     }
@@ -629,6 +694,25 @@ impl CoopEvent {
                 sender_slot: b[5],
                 category: b[6],
                 pos: [f32_at(8), f32_at(12), f32_at(16)],
+            }),
+            11 if b.len() >= 44 => Some(Self::ObjectDrop {
+                sender_slot: b[5],
+                drop_id: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                model_hash64: u64::from_le_bytes(b[12..20].try_into().unwrap()),
+                item_hash: u32::from_le_bytes(b[20..24].try_into().unwrap()),
+                cash_value: u32::from_le_bytes(b[24..28].try_into().unwrap()),
+                pos: [f32_at(28), f32_at(32), f32_at(36)],
+                heading: f32_at(40),
+            }),
+            12 if b.len() >= 28 => Some(Self::ObjectMove {
+                sender_slot: b[5],
+                drop_id: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                pos: [f32_at(12), f32_at(16), f32_at(20)],
+                heading: f32_at(24),
+            }),
+            13 if b.len() >= 12 => Some(Self::ObjectPickup {
+                sender_slot: b[5],
+                drop_id: u32::from_le_bytes(b[8..12].try_into().unwrap()),
             }),
             _ => None,
         }
@@ -745,6 +829,25 @@ mod tests {
                 sender_slot: 0,
                 category: speech_cat::INSULT,
                 pos: [12.0, -34.0, 5.0],
+            },
+            CoopEvent::ObjectDrop {
+                sender_slot: 0,
+                drop_id: 99,
+                model_hash64: 0x1122_3344_5566_7788,
+                item_hash: 0x0c46_4432,
+                cash_value: 5000,
+                pos: [10.0, 20.0, 3.0],
+                heading: 0.75,
+            },
+            CoopEvent::ObjectMove {
+                sender_slot: 0,
+                drop_id: 99,
+                pos: [10.5, 20.2, 2.9],
+                heading: 0.80,
+            },
+            CoopEvent::ObjectPickup {
+                sender_slot: 1,
+                drop_id: 99,
             },
         ];
         for ev in evs {

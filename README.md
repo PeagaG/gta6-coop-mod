@@ -1,4 +1,4 @@
-# GTA VI Co-op Mod Universal (v1.2.0)
+# GTA VI Co-op Mod Universal (v1.3.0)
 
 Mod Co-op Standalone em Rust para **GTA VI (build Xbox `1.0.2.1`, Title ID `7952987A`)** rodando no **LarpCity** (e emuladores compatíveis), **100% independente** (não precisa do Menyoo-DX12, compatível com DLSS Frame Generation / Streamline, FSR 3 e Intel/AMD x86-64-v3).
 
@@ -9,15 +9,15 @@ Mod Co-op Standalone em Rust para **GTA VI (build Xbox `1.0.2.1`, Title ID `7952
 Copie e cole o bloco abaixo na IA do PC do seu amigo (Antigravity, Cursor, Claude Code, Codex, etc.):
 
 ```text
-Instale e configure o mod GTA VI Co-op Universal (v1.2.0) no meu PC a partir do repositório:
+Instale e configure o mod GTA VI Co-op Universal (v1.3.0) no meu PC a partir do repositório:
 https://github.com/PeagaG/gta6-coop-mod
 
 Siga estes passos exatamente nesta ordem e com segurança total:
 1. Localize automaticamente a pasta do meu emulador LarpCity onde está o `larp.exe` (ex.: `C:\Larp-Oficial\bin\larp.exe` ou outra pasta no PC). Confirme se o jogo não está aberto; se estiver, me avise para fechar antes de copiar as DLLs.
 2. FAÇA PRIMEIRO UM BACKUP COMPLETO DO MEU SAVE SOLO (`data\7952987A` dentro da pasta do LarpCity, ou `%LOCALAPPDATA%\larp\data\7952987A`) em uma pasta/zip datada de backup e confirme a contagem de arquivos copiados. Nunca apague ou sobrescreva meu save original.
-3. Baixe o pacote compilado mais recente da Release `v1.2.0` em:
+3. Baixe o pacote compilado mais recente da Release `v1.3.0` em:
    https://github.com/PeagaG/gta6-coop-mod/releases/latest
-   (arquivo `GTA6-Coop-Mod-v1.2.0-Windows-x64.zip`).
+   (arquivo `GTA6-Coop-Mod-v1.3.0-Windows-x64.zip`).
 4. Extraia o pacote e instale dentro da pasta `bin\` do meu LarpCity:
    - Se já existir um `dxgi.dll` (como Menyoo-DX12 ou OptiScaler), renomeie o existente para `dxgi_chain.dll` para chain-loading transparente.
    - Copie o `dxgi.dll` do mod para `bin\dxgi.dll`.
@@ -28,7 +28,12 @@ Siga estes passos exatamente nesta ordem e com segurança total:
 
 ---
 
-## ✨ Recursos da v1.2.0
+## ✨ Recursos da v1.3.0
+
+- **Bolsas de Dinheiro, Espólios, Joias & Coleta Real Compartilhada (`object_pool` + `create_object_direct` + inventário):**
+  - Qualquer bolsa, arma, joia ou espólio dropado no chão perto de você é detectado automaticamente no `object_pool`, replicado com física real no chão do seu amigo (acompanhando posição/rolagem) e **desaparece dos dois mundos ao ser coletado!**
+  - **Coleta real apertando `[E]`:** ao chegar perto de um espólio/bolsa dropado pelo amigo, o HUD mostra `[E] Pegar Bolsa de Dinheiro / Espolio`, creditando o **dinheiro real na carteira (`+$5.000` oficial no HUD)** e entregando os **itens reais (`Bag of Cash`, `Jewelry`, `Duffel Bag`)** no inventário!
+  - **Bolsa de Assalto nas Costas (`Duffel Bag` 3D):** sincronizada ao vivo entre os jogadores + opção no menu `F5` → `Dupla` para jogar Bolsa de Dinheiro (`$5.000`) ou Espólio de Joias/Ouro (`$2.500`) no chão para dividir o lucro!
 
 - **Menu Visual In-Game (`F5`) + Pílula HUD Vice City** (overlay Win32 transparente `0 ms` GPU — zero hook em DX12/Streamline, mantendo DLSS Frame Generation intacto):
   - **Aba `Salas`:**

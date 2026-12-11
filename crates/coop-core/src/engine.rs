@@ -64,6 +64,18 @@ struct PedCreationParams {
     raw: [u8; 0x180],
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct ObjectCreationParams {
+    raw: [u8; 0x100],
+}
+
+impl Default for ObjectCreationParams {
+    fn default() -> Self {
+        Self { raw: [0u8; 0x100] }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct MetaPedOutfitHandle {
@@ -232,6 +244,10 @@ impl GameEngine {
 
     pub fn is_vehicle_live(&self, veh: usize) -> bool {
         self.is_entity_live_in_pool(self.rvas.vehicle_pool, veh)
+    }
+
+    pub fn is_object_live(&self, obj: usize) -> bool {
+        self.is_entity_live_in_pool(self.rvas.object_pool, obj)
     }
 
     pub fn entity_pos_heading(&self, ent: usize) -> Option<([f32; 3], f32)> {
@@ -1174,6 +1190,265 @@ impl GameEngine {
             let f: extern "system" fn(u64, u8) =
                 std::mem::transmute(self.base + self.rvas.destroy_entity);
             f(veh as u64, 0);
+        }
+    }
+
+    pub fn destroy_object(&self, obj: usize) {
+        if !self.is_object_live(obj) {
+            return;
+        }
+        // SAFETY: ABI verificada `destroy_entity(ent: u64, flag: u8)`.
+        unsafe {
+            let f: extern "system" fn(u64, u8) =
+                std::mem::transmute(self.base + self.rvas.destroy_entity);
+            f(obj as u64, 0);
+        }
+    }
+
+    pub fn move_object(&self, obj: usize, pos: [f32; 3], heading: f32) {
+        if !self.is_object_live(obj) || !pos.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        // SAFETY: `CEntity::SetMatrix` (`vtable + 0x170`) com `pack_sector_pos`.
+        unsafe {
+            let vtable = rd::<usize>(obj);
+            if is_valid_ptr(vtable) {
+                let set_mat_addr = rd::<usize>(vtable + 0x170);
+                if is_valid_ptr(set_mat_addr) {
+                    let (s, c) = heading.sin_cos();
+                    let mat = Mat34V {
+                        right: [c, s, 0.0, 0.0],
+                        forward: [-s, c, 0.0, 0.0],
+                        up: [0.0, 0.0, 1.0, 0.0],
+                        pos_packed: pack_sector_pos(pos),
+                    };
+                    let set_mat: extern "system" fn(u64, *const Mat34V, u8, u8, u8) =
+                        std::mem::transmute(set_mat_addr);
+                    set_mat(obj as u64, &mat, 1, 1, 0);
+                }
+            }
+        }
+    }
+
+    /// Varre `object_pool (0x0abb_e2e8)` num raio ao redor de `origin`, retornando
+    /// `(obj_ptr, model_hash64, pos, heading)` para detectar bolsas/espolios/armas dropadas no chao.
+    pub fn scan_objects_near(
+        &self,
+        origin: [f32; 3],
+        radius: f32,
+    ) -> Vec<(usize, u64, [f32; 3], f32)> {
+        let mut out = Vec::new();
+        let max_d2 = radius * radius;
+        self.iter_pool(self.rvas.object_pool, |ent| {
+            let Some((pos, heading)) = self.entity_pos_heading(ent) else {
+                return;
+            };
+            if dist_sq(origin, pos) > max_d2 {
+                return;
+            }
+            let model = self.entity_model_hash64(ent);
+            if model != 0 {
+                out.push((ent, model, pos, heading));
+            }
+        });
+        out
+    }
+
+    /// Spawna um objeto fisico/dinamico (bolsa, espolio, joia, arma, caixa) direto na main thread
+    /// via `object_params_init (0x0086_e840)` + `create_object_direct (0x0127_6fa0)` (streaming interno).
+    pub fn spawn_object_direct(&self, hash64: u64, pos: [f32; 3], dynamic: bool) -> bool {
+        if hash64 == 0
+            || self.rvas.object_params_init == 0
+            || self.rvas.create_object_direct == 0
+            || !pos.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        let model_id = self.resolve_model_id(hash64);
+        if (model_id & INVALID_MODEL_ID) == INVALID_MODEL_ID {
+            return false;
+        }
+        // SAFETY: ABIs verificadas na build 1.0.2.1 (`finish_prop_spawn_at`, 100% scrThread-free).
+        unsafe {
+            let mut params = ObjectCreationParams::default();
+            let init_fn: extern "system" fn(*mut ObjectCreationParams, u64, u32) -> *mut u8 =
+                std::mem::transmute(self.base + self.rvas.object_params_init);
+            let _ = init_fn(&mut params, hash64, 5);
+
+            let one_b = 1.0f32.to_le_bytes();
+            params.raw[0x00..0x30].fill(0);
+            params.raw[0x00..0x04].copy_from_slice(&one_b);
+            params.raw[0x14..0x18].copy_from_slice(&one_b);
+            params.raw[0x28..0x2c].copy_from_slice(&one_b);
+            params.raw[0x30..0x34].copy_from_slice(&pos[0].to_le_bytes());
+            params.raw[0x34..0x38].copy_from_slice(&pos[1].to_le_bytes());
+            params.raw[0x38..0x3c].copy_from_slice(&pos[2].to_le_bytes());
+            params.raw[0x3c..0x40].copy_from_slice(&0.0f32.to_le_bytes());
+            params.raw[0x40] = 2;
+            params.raw[0x4c..0x50].copy_from_slice(&model_id.to_le_bytes());
+            params.raw[0x6c..0x70].fill(0);
+            params.raw[0x91] |= 1;
+            let mut b92 = params.raw[0x92] & 0xf6;
+            if dynamic {
+                b92 |= 1;
+            }
+            params.raw[0x92] = b92;
+
+            let z0 = [0u64; 4];
+            let z1 = [0u64; 4];
+            let z2 = [0u64; 4];
+            let z3 = [0u64; 4];
+            let create_fn: extern "system" fn(
+                *mut ObjectCreationParams,
+                *const [u64; 4],
+                *const [u64; 4],
+                *const [u64; 4],
+                *const [u64; 4],
+            ) -> i32 = std::mem::transmute(self.base + self.rvas.create_object_direct);
+            create_fn(&mut params, &z0, &z1, &z2, &z3) != -1
+        }
+    }
+
+    /// Localiza um `CObject*` recem-criado no `object_pool` pelo `hash64` perto de `pos`.
+    pub fn find_new_object_by_hash(
+        &self,
+        hash64: u64,
+        pos: [f32; 3],
+        exclude: &[usize],
+    ) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        let max_d2 = 5.0 * 5.0;
+        self.iter_pool(self.rvas.object_pool, |ent| {
+            if exclude.contains(&ent) {
+                return;
+            }
+            if self.entity_model_hash64(ent) != hash64 {
+                return;
+            }
+            let Some((p, _)) = self.entity_pos_heading(ent) else {
+                return;
+            };
+            let d2 = dist_sq(pos, p);
+            if d2 <= max_d2 && best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((ent, d2));
+            }
+        });
+        best.map(|(e, _)| e)
+    }
+
+    /// Entrega dinheiro (`currency_cash_hash`) ou qualquer item/espolio real (Bolsa de Dinheiro,
+    /// Joias, Ouro, Duffel Bag) diretamente no inventario do jogador com notificacao oficial no HUD!
+    pub fn give_inventory_item_or_cash(&self, ped: usize, item_hash: u32, qty: i64) -> bool {
+        if item_hash == 0
+            || qty <= 0
+            || !self.is_ped_live(ped)
+            || self.rvas.inv_add_item_direct_slot == 0
+        {
+            return false;
+        }
+        // SAFETY: ABIs verificadas (`get_ped_inventory`/`get_ped_inv_alt` + `inv_add_item_direct_slot`).
+        unsafe {
+            let ent_id = rd::<u32>(ped + self.rvas.ped_entity_id);
+            if ent_id == 0 {
+                return false;
+            }
+            let invalid_tx = if self.rvas.inv_invalid_tx_id != 0 {
+                rd::<u32>(self.base + self.rvas.inv_invalid_tx_id)
+            } else {
+                0
+            };
+            let mut notify_flags = [0u8; 16];
+            notify_flags[0] = 1;
+            let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
+                std::mem::transmute(self.base + self.rvas.inv_add_item_direct_slot);
+
+            for fn_inv in [self.rvas.get_ped_inventory, self.rvas.get_ped_inv_alt] {
+                if fn_inv == 0 {
+                    continue;
+                }
+                let get_inv: extern "system" fn(u32) -> u64 =
+                    std::mem::transmute(self.base + fn_inv);
+                let inv = get_inv(ent_id);
+                if !is_valid_ptr(inv as usize) {
+                    continue;
+                }
+                for reason in [self.rvas.add_item_reason, self.rvas.weapon_add_reason] {
+                    if reason == 0 {
+                        continue;
+                    }
+                    let mut tx_out: u32 = 0;
+                    add_direct(inv, &mut tx_out, item_hash, qty, reason, notify_flags.as_ptr());
+                    if tx_out != 0 && (invalid_tx == 0 || tx_out != invalid_tx) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn give_cash(&self, ped: usize, amount: i64) -> bool {
+        self.give_inventory_item_or_cash(ped, self.rvas.currency_cash_hash, amount)
+    }
+
+    /// Equipa ou remove a Bolsa de Assalto (Duffel Bag 3D) nas costas de qualquer `CPed*`.
+    pub fn set_ped_duffel_bag(&self, ped: usize, enable: bool) -> bool {
+        if !self.is_ped_live(ped) {
+            return false;
+        }
+        if !enable {
+            if self.rvas.remove_shop_item_by_cat == 0 {
+                return false;
+            }
+            let Some(ped_h) = self.get_script_handle(ped) else {
+                return false;
+            };
+            // SAFETY: ABI verificada `remove_shop_item_by_cat(&ped_h, cat_hash)`.
+            unsafe {
+                let rem: extern "system" fn(*const ScriptHandle, u32) =
+                    std::mem::transmute(self.base + self.rvas.remove_shop_item_by_cat);
+                rem(&ped_h, self.rvas.metaped_cat_duffel_bag);
+            }
+            return true;
+        }
+        // Equipa item real no inventario (se aplicavel) e aplica o mesh 3D da Duffel Bag em modo MERGE
+        let _ = self.give_inventory_item_or_cash(ped, self.rvas.item_hash_duffel_bag, 1);
+        if self.rvas.apply_metaped_item_direct == 0 {
+            return true;
+        }
+        // SAFETY: ABI verificada `apply_metaped_item_direct(ped, &h12, mode=1 MERGE, null, &zero32, &zero32)`.
+        unsafe {
+            let mi = rd::<usize>(ped + self.rvas.entity_model_info_off);
+            if !is_valid_ptr(mi) {
+                return false;
+            }
+            let model_id = rd::<u32>(mi + 0x5c);
+            let lookup: extern "system" fn(*mut MetaPedOutfitHandle, u32, u32) -> *mut MetaPedOutfitHandle =
+                std::mem::transmute(self.base + self.rvas.lookup_metaped_outfit);
+            let mut oh = MetaPedOutfitHandle::default();
+            lookup(&mut oh, model_id, self.rvas.metaped_bag_body_loot_0);
+            if oh.outfit_hash == 0 {
+                return false;
+            }
+            oh.flags = (oh.flags & !0x00FF_0000) | 0x000F_0000;
+            let h12: [u8; 12] = std::mem::transmute(oh);
+            let zero = AlignedZero32::default();
+            let apply_direct: extern "system" fn(
+                u64,
+                *const [u8; 12],
+                u8,
+                *const u8,
+                *const [u64; 4],
+                *const [u64; 4],
+            ) -> u8 = std::mem::transmute(self.base + self.rvas.apply_metaped_item_direct);
+            apply_direct(
+                ped as u64,
+                &h12,
+                1, // MERGE: nao remove roupas atuais!
+                std::ptr::null(),
+                &zero.0,
+                &zero.0,
+            ) != 0
         }
     }
 

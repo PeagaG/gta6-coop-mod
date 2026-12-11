@@ -187,9 +187,11 @@ pub struct HudSnapshot {
     pub sync_npcs: bool,
     pub suppress_pop: bool,
     pub revive_enabled: bool,
+    pub has_duffel: bool,
     pub npc_count: usize,
     pub public_rooms: Vec<RoomEntryUi>,
     pub sky_banner: Option<String>,
+    pub pickup_prompt: Option<String>,
     pub downed_secs_left: Option<u64>,
     pub swap_prompt: Option<String>,
     pub heist_banner: Option<String>,
@@ -218,6 +220,9 @@ pub enum UiAction {
     StartHeist(u8),
     CancelHeist,
     Speak(u8),
+    ToggleDuffelBag,
+    DropCashBag,
+    DropJewelryLoot,
 }
 
 struct MenuItem {
@@ -318,6 +323,21 @@ fn build_tab_items(tab: usize, s: &HudSnapshot) -> Vec<MenuItem> {
                 label: "Comemorar em Dupla (Voz real)".into(),
                 value: "[Falar]".into(),
                 action: UiAction::Speak(coop_proto::speech_cat::CHEER),
+            },
+            MenuItem {
+                label: "Bolsa de Assalto nas Costas (Duffel)".into(),
+                value: on_off(s.has_duffel),
+                action: UiAction::ToggleDuffelBag,
+            },
+            MenuItem {
+                label: "Jogar Bolsa de Dinheiro no Chao ($5.000)".into(),
+                value: "[Dropar]".into(),
+                action: UiAction::DropCashBag,
+            },
+            MenuItem {
+                label: "Jogar Espolio de Joias/Ouro no Chao ($2.500)".into(),
+                value: "[Dropar]".into(),
+                action: UiAction::DropJewelryLoot,
             },
         ],
         2 => vec![
@@ -622,6 +642,18 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                     draw_text(mdc, sky_msg, bx + 16, by0 + 11, bx + bw - 16, by0 + 38, neon_cyan, 1);
                 }
 
+                // 0b. Prompt de coleta [E] quando perto de bolsa/espolio/joia no chao
+                if let Some(pick_msg) = &snap.pickup_prompt {
+                    let pw = 520;
+                    let px = (scr_w - pw) / 2;
+                    let py = scr_h - 140;
+                    fill(mdc, px, py, px + pw, py + 40, rgb(14, 24, 34));
+                    fill(mdc, px, py, px + pw, py + 3, neon_gold);
+                    fill(mdc, px, py + 37, px + pw, py + 40, neon_cyan);
+                    SelectObject(mdc, font_body);
+                    draw_text(mdc, pick_msg, px + 14, py + 9, px + pw - 14, py + 34, neon_gold, 1);
+                }
+
                 // 1. Pilula HUD no topo direito
                 if snap.show_hud {
                     let pw = 450;
@@ -699,7 +731,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                     SelectObject(mdc, font_title);
                     draw_text(
                         mdc,
-                        "GTA VI CO-OP UNIVERSAL  v1.2.0",
+                        "GTA VI CO-OP UNIVERSAL  v1.3.0",
                         mx + 14,
                         my + 12,
                         mx + mw - 14,
