@@ -1720,7 +1720,36 @@ impl CoopSession {
                 }
                 peer.prev_jumping = is_jumping;
 
-                if peer.veh_ptr != 0 && self.engine.is_vehicle_live(peer.veh_ptr) {
+                let peer_in_veh = (peer.last_state.flags & pflags::IN_VEHICLE) != 0
+                    && peer.last_state.veh_model != 0;
+                if peer_in_veh {
+                    if peer.veh_ptr != 0 && !self.engine.is_vehicle_live(peer.veh_ptr) {
+                        peer.veh_ptr = 0;
+                    }
+                    if peer.veh_ptr == 0 && now.duration_since(self.last_spawn_at) >= SPAWN_COOLDOWN {
+                        let local_veh = self.engine.current_vehicle();
+                        if let Some(veh) = self.engine.find_or_spawn_peer_vehicle(
+                            peer.last_state.veh_model,
+                            peer.last_state.veh_pos,
+                            local_veh,
+                        ) {
+                            self.engine.move_vehicle(
+                                veh,
+                                peer.last_state.veh_pos,
+                                [0.0; 3],
+                                peer.last_state.veh_heading,
+                            );
+                            self.engine.warp_ped_into_vehicle(peer.ped_ptr, veh, -1);
+                            peer.veh_ptr = veh;
+                            self.last_spawn_at = now;
+                        }
+                    }
+                } else if peer.veh_ptr != 0 {
+                    self.engine.detach_ped_from_vehicle(peer.ped_ptr);
+                    peer.veh_ptr = 0;
+                }
+
+                if peer_in_veh && peer.veh_ptr != 0 && self.engine.is_vehicle_live(peer.veh_ptr) {
                     let vel = peer.glide.velocity();
                     self.engine.move_vehicle(
                         peer.veh_ptr,

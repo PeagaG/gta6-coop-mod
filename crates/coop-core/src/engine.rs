@@ -1794,6 +1794,69 @@ impl GameEngine {
         }
     }
 
+    /// Encontra um veiculo existente do modelo `hash64` proximo de `pos`, ou spawna um novo
+    /// (desvinculando `cheat_vehicle_handle` antes para nao apagar outros carros) e devolve o `CVehicle*`.
+    pub fn find_or_spawn_peer_vehicle(
+        &mut self,
+        hash64: u64,
+        pos: [f32; 3],
+        exclude_veh: usize,
+    ) -> Option<usize> {
+        if hash64 == 0 {
+            return None;
+        }
+        // 1. Reaproveita carro do mesmo modelo ja presente a <= 12 m (ex.: voces dois perto do mesmo carro!)
+        let mut best: Option<(usize, f32)> = None;
+        let max_d2 = 12.0 * 12.0;
+        self.iter_pool(self.rvas.vehicle_pool, |ent| {
+            if ent == exclude_veh {
+                return;
+            }
+            if self.entity_model_hash64(ent) != hash64 {
+                return;
+            }
+            let Some((p, _)) = self.entity_pos_heading(ent) else {
+                return;
+            };
+            let d2 = dist_sq(pos, p);
+            if d2 <= max_d2 && best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((ent, d2));
+            }
+        });
+        if let Some((veh, _)) = best {
+            return Some(veh);
+        }
+
+        // 2. Spawna o carro via `spawn_cheat_vehicle` (limpando handle anterior para preservar carros existentes)
+        if self.rvas.spawn_cheat_vehicle == 0 || self.rvas.get_entity_from_handle == 0 {
+            return None;
+        }
+        self.ensure_model_loaded(hash64)?;
+        // SAFETY: ABIs verificadas (`cheat_vehicle_handle`, `spawn_cheat_vehicle`, `get_entity_from_handle`).
+        unsafe {
+            if self.rvas.cheat_vehicle_handle != 0 {
+                wr::<u32>(self.base + self.rvas.cheat_vehicle_handle, 0x0001_FFFF);
+            }
+            let spawn_fn: extern "system" fn(u64) =
+                std::mem::transmute(self.base + self.rvas.spawn_cheat_vehicle);
+            spawn_fn(hash64);
+            if self.rvas.cheat_vehicle_handle != 0 {
+                let h = rd::<u32>(self.base + self.rvas.cheat_vehicle_handle);
+                if (h & 0x0001_FFFF) != 0x0001_FFFF {
+                    let get_ent: extern "system" fn(u32) -> u64 =
+                        std::mem::transmute(self.base + self.rvas.get_entity_from_handle);
+                    let veh = get_ent(h) as usize;
+                    // Desvincula imediatamente para nunca apagar esse carro no proximo spawn
+                    wr::<u32>(self.base + self.rvas.cheat_vehicle_handle, 0x0001_FFFF);
+                    if self.is_vehicle_live(veh) {
+                        return Some(veh);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     #[allow(dead_code)]
     pub fn spawn_vehicle_by_hash64(&mut self, hash64: u64) -> bool {
         if hash64 == 0 || self.rvas.spawn_cheat_vehicle == 0 {
