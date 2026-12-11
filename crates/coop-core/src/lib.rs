@@ -1,4 +1,4 @@
-//! Ponto de entrada C-ABI de `coop_core.dll` v1.4.9 (recarregavel ao vivo pelo `dxgi.dll`).
+//! Ponto de entrada C-ABI de `coop_core.dll` v1.4.10 (recarregavel ao vivo pelo `dxgi.dll`).
 
 mod config;
 mod crash_log;
@@ -48,7 +48,7 @@ pub unsafe extern "C" fn coop_core_init(
     log_core(
         &stuff_dir,
         &format!(
-            "coop_core v1.4.9 inicializado (game_base={game_base:#x}, script_bridge={script_ok}, sky_cam={sky_ok}, explosion_hook={expl_ok}, crash_log={crash_ok}, anti_slowmo={}, sync_npcs={}, revive={})",
+            "coop_core v1.4.10 inicializado (game_base={game_base:#x}, script_bridge={script_ok}, sky_cam={sky_ok}, explosion_hook={expl_ok}, crash_log={crash_ok}, anti_slowmo={}, sync_npcs={}, revive={})",
             cfg.anti_slowmo, cfg.sync_npcs, cfg.revive_enabled
         ),
     );

@@ -73,6 +73,8 @@ fn key_pressed(vk: i32, prev: &mut bool) -> bool {
 struct RemotePeer {
     last_state: PlayerState,
     glide: Glide,
+    /// Ultimo puxao de trilha com o boneco correndo (no maximo 1 a cada 1,5 s).
+    last_path_fix: Instant,
     ped_ptr: usize,
     veh_ptr: usize,
     /// `true` quando o ped e o protagonista real da historia reaproveitado (nao destruir ao sair!).
@@ -224,7 +226,7 @@ impl CoopSession {
             public_rooms: Vec::new(),
             rooms_rx,
             toast: Some((
-                "GTA VI Co-op v1.4.9 (Modo Solo)! [F5] Criar ou Entrar em Sala".into(),
+                "GTA VI Co-op v1.4.10 (Modo Solo)! [F5] Criar ou Entrar em Sala".into(),
                 now,
             )),
             gamepad: GamepadTracker::default(),
@@ -1119,6 +1121,7 @@ impl CoopSession {
                         .or_insert_with(|| RemotePeer {
                             last_state: ps,
                             glide: Glide::new(ps.pos, ps.heading, now),
+                            last_path_fix: now,
                             ped_ptr: 0,
                             veh_ptr: 0,
                             story_owned: false,
@@ -2513,19 +2516,25 @@ impl CoopSession {
                         self.engine.move_ped(peer.ped_ptr, pos, [0.0; 3], h, true);
                     } else if speed_xy <= 0.35
                         && !in_cover
-                        && (err_3d > 0.25 || dh.abs() > 0.45)
-                        && err_3d < 2.5
+                        && (err_3d > 0.2 || dh.abs() > 0.45)
+                        && err_3d <= 0.6
                     {
-                        // Parado: encaixa no ponto e na direcao exatos (sem fade, mantem a animacao).
+                        // Parado e quase no lugar: so o ajuste fino de ponto e direcao. Mais longe
+                        // ele anda ate la (encaixar de longe fazia o boneco deslizar).
                         self.engine.move_ped(peer.ped_ptr, pos, [0.0; 3], h, false);
-                    } else if speed_xy > 0.35 && err_3d > 3.0 {
-                        // Andando muito atrasado/adiantado: puxa para a trilha sem parar o passo.
+                    } else if speed_xy > 0.35
+                        && err_3d > 6.0
+                        && now.duration_since(peer.last_path_fix) >= Duration::from_millis(1500)
+                    {
+                        // Correndo e muito fora da trilha: um puxao raro. Puxar todo quadro (o boneco
+                        // sempre fica uns metros atras da posicao prevista) quebrava o passo.
+                        peer.last_path_fix = now;
                         self.engine.move_ped(peer.ped_ptr, pos, vel, h, false);
                     }
                     if err_3d > 10.0 {
                         // Ja teleportado acima; as tarefas recomecam no proximo quadro.
                     } else if script_bridge::is_active() && peer.script_handle != [0, 0] {
-                        let moving = speed_xy > 0.35 || err_3d > 2.5;
+                        let moving = speed_xy > 0.35 || err_3d > 0.6;
                         let run_spd = if (peer.last_state.flags & pflags::SPRINTING) != 0
                             || (peer.last_state.gait & gait_bits::SPEED_MASK) >= 3
                             || speed_xy >= 4.2
@@ -2732,7 +2741,7 @@ impl CoopSession {
         }
         log_core(
             &self.cfg.stuff_dir,
-            "coop_core v1.4.9 encerrado com seguranca.",
+            "coop_core v1.4.10 encerrado com seguranca.",
         );
     }
 }
