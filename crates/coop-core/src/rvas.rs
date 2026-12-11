@@ -1,0 +1,312 @@
+//! Tabela de RVAs da build 1.0.2.1 (`game_scarlett_master.exe`),
+//! alinhada ao `rvas.json` validado (Schema v28) com suporte a override externo.
+
+use std::fs;
+use std::path::Path;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct Rvas {
+    // Globals
+    pub local_player_ped: usize,
+    pub current_vehicle: usize,
+    pub ped_pool: usize,
+    pub vehicle_pool: usize,
+    pub weather_struct: usize,
+    pub clock_datetime: usize,
+    pub g_is_game_paused: usize,
+    pub g_mission_mgr: usize,
+    pub meta_ped_outfit_store: usize,
+    pub fw_timer_time_scale: usize,
+    pub time_scale_max_mode: usize,
+    pub ped_density_mult: [usize; 6],
+    pub veh_density_mult: [usize; 2],
+    pub protag_model_hash_0: u64,
+    pub protag_model_hash_1: u64,
+    pub weapon_add_reason: u32,
+    pub speech_params_force: u32,
+    pub speech_params_standard: u32,
+    pub speech_hash_greet: u32,
+    pub speech_hash_greet_friendly: u32,
+    pub speech_hash_taunt: u32,
+    pub speech_hash_curse: u32,
+    pub speech_hash_cheer: u32,
+    pub speech_hash_thanks: u32,
+    pub speech_hash_shocked: u32,
+    pub speech_hash_insult: u32,
+    pub speech_hash_bye: u32,
+
+    // Offsets
+    pub entity_model_info_off: usize,
+    pub entity_ph_inst: usize,
+    pub ped_entity_id: usize,
+    pub model_info_hash64_off: usize,
+    pub ped_right_vec: usize,
+    pub ped_forward_vec: usize,
+    pub ped_up_vec: usize,
+    pub ped_pos_packed: usize,
+    pub pool_storage: usize,
+    pub pool_elem_size: usize,
+    pub pool_max_count: usize,
+    pub pool_active_count: usize,
+    pub pool_flags: usize,
+    pub clock_hour: usize,
+    pub clock_minute: usize,
+    pub weather_next_type: usize,
+    pub wanted_level_off: usize,
+    pub veh_siren_flags: usize,
+    pub health_comp_cur_off: usize,
+    pub health_comp_max_off: usize,
+
+    // Functions
+    pub world_set_wind_or_scale: usize,
+    pub get_model_id_from_hash64: usize,
+    pub request_model_by_id: usize,
+    pub is_model_loaded_by_id: usize,
+    pub ped_params_ctor: usize,
+    pub create_ped_direct: usize,
+    pub set_ped_random_variation: usize,
+    pub reset_entity_alpha: usize,
+    pub add_ped_to_world: usize,
+    pub ped_set_mission_owner: usize,
+    pub clear_ped_tasks: usize,
+    pub destroy_entity: usize,
+    pub get_ped_seat_warp_comp: usize,
+    pub get_ped_metaped_comp: usize,
+    pub lookup_metaped_outfit: usize,
+    pub pick_random_metaped_outfit: usize,
+    pub stream_and_apply_metaped_outfit: usize,
+    pub spawn_cheat_vehicle: usize,
+    pub add_explosion_native: usize,
+    pub ped_teleport: usize,
+    pub set_entity_velocity: usize,
+    pub update_entity_world: usize,
+    pub get_phys_sync_comp: usize,
+    pub commit_phys_sync: usize,
+    pub set_entity_damage_proof: usize,
+    pub get_ped_health_comp: usize,
+    pub health_comp_set_health: usize,
+    pub is_ped_dead: usize,
+    pub set_ped_ai_flee_flags: usize,
+    pub clear_ped_tasks_immediately: usize,
+    pub get_ped_weapon_mgr: usize,
+    pub get_current_weapon: usize,
+    pub give_weapon_to_ped: usize,
+    pub give_weapon_inner: usize,
+    pub equip_ped_weapon: usize,
+    pub warp_ped_into_vehicle: usize,
+    pub ped_detach_from_vehicle: usize,
+    pub veh_set_siren: usize,
+    pub get_wanted_component: usize,
+    pub set_wanted_level: usize,
+    pub clock_set_time: usize,
+    pub force_weather: usize,
+    pub is_ped_protag_male: usize,
+    pub is_ped_protag_female: usize,
+    pub get_player_swap_mgr: usize,
+    pub change_player_ped_mgr: usize,
+    pub ped_refresh_post_swap: usize,
+    pub get_post_swap_mgr: usize,
+    pub post_swap_mgr_commit: usize,
+    pub activate_protag_interactions: usize,
+    pub mission_mgr_clear: usize,
+    pub get_active_mission_hash: usize,
+    pub get_world_height_at_xy: usize,
+    pub give_ped_nm_message: usize,
+    pub set_ped_can_ragdoll: usize,
+    pub replenish_ped_health: usize,
+    pub task_combat_ped: usize,
+    pub task_follow_to_offset: usize,
+    pub get_script_handle_for_entity: usize,
+    pub task_vehicle_chase: usize,
+    pub task_vehicle_drive_to_coord: usize,
+    pub task_hands_up: usize,
+    pub set_ped_rel_group_hash: usize,
+    pub ui_game_feed_post: usize,
+    pub audio_is_ambient_speech_playing: usize,
+    pub speech_req_init: usize,
+    pub speech_req_set_params: usize,
+    pub speech_play_ped_direct: usize,
+    pub speech_req_dtor_inner: usize,
+    pub speech_req_heap_free: usize,
+}
+
+impl Default for Rvas {
+    fn default() -> Self {
+        Self {
+            // Globals (verificados no rvas.json 1.0.2.1)
+            local_player_ped: 0x0ab5_6e38,
+            current_vehicle: 0x0ab7_60c8,
+            ped_pool: 0x0abb_6918,
+            vehicle_pool: 0x0abb_e8c8,
+            weather_struct: 0x0ab4_5e80,
+            clock_datetime: 0x0ab5_cdc0,
+            g_is_game_paused: 0x0744_6278,
+            g_mission_mgr: 0x07bd_bff0,
+            meta_ped_outfit_store: 0x078a_9640,
+            fw_timer_time_scale: 0x06df_5b80,
+            time_scale_max_mode: 0x0ab7_78b0,
+            ped_density_mult: [
+                0x06dd_5894,
+                0x06dd_58a0,
+                0x06dd_58b8,
+                0x06dd_5880,
+                0x06dd_5888,
+                0x06dd_588c,
+            ],
+            veh_density_mult: [0x06dc_9b8c, 0x06dc_9b98],
+            protag_model_hash_0: 0x6b13_b6b4_3f95_9856,
+            protag_model_hash_1: 0xfbf1_dae4_1545_b75d,
+            weapon_add_reason: 0xe519_1663,
+            speech_params_force: 0xf85d_d899,
+            speech_params_standard: 0x3ca9_fb81,
+            speech_hash_greet: 0x9c02_3eca,
+            speech_hash_greet_friendly: 0x9123_729a,
+            speech_hash_taunt: 0x7544_ff0b,
+            speech_hash_curse: 0xd24f_f087,
+            speech_hash_cheer: 0x8a9a_e125,
+            speech_hash_thanks: 0x697b_520f,
+            speech_hash_shocked: 0x3780_e306,
+            speech_hash_insult: 0xa2bf_3ad2,
+            speech_hash_bye: 0x9ae2_b3fc,
+
+            // Offsets
+            entity_model_info_off: 0x20,
+            entity_ph_inst: 0x38,
+            ped_entity_id: 0x9c,
+            model_info_hash64_off: 0x60,
+            ped_right_vec: 0x40,
+            ped_forward_vec: 0x50,
+            ped_up_vec: 0x60,
+            ped_pos_packed: 0x70,
+            pool_storage: 0x00,
+            pool_elem_size: 0x08,
+            pool_max_count: 0x0c,
+            pool_active_count: 0x10,
+            pool_flags: 0x28,
+            clock_hour: 0x10,
+            clock_minute: 0x14,
+            weather_next_type: 0x314,
+            wanted_level_off: 0x5f2c,
+            veh_siren_flags: 0x220,
+            health_comp_cur_off: 0x40,
+            health_comp_max_off: 0x38,
+
+            // Functions
+            world_set_wind_or_scale: 0x03e9_57b0,
+            get_model_id_from_hash64: 0x000b_f810,
+            request_model_by_id: 0x03b2_5440,
+            is_model_loaded_by_id: 0x005f_30e0,
+            ped_params_ctor: 0x009a_c2e0,
+            create_ped_direct: 0x03b6_a750,
+            set_ped_random_variation: 0x0128_ac60,
+            reset_entity_alpha: 0x03c2_8c50,
+            add_ped_to_world: 0x00cb_5900,
+            ped_set_mission_owner: 0x00cd_d5b0,
+            clear_ped_tasks: 0x044f_7690,
+            destroy_entity: 0x009e_a7e0,
+            get_ped_seat_warp_comp: 0x01b6_1240,
+            get_ped_metaped_comp: 0x050a_16e0,
+            lookup_metaped_outfit: 0x0075_e940,
+            pick_random_metaped_outfit: 0x0075_f0e0,
+            stream_and_apply_metaped_outfit: 0x0279_7ae0,
+            spawn_cheat_vehicle: 0x0301_1d30,
+            add_explosion_native: 0x03c3_88d0,
+            ped_teleport: 0x01ca_ad90,
+            set_entity_velocity: 0x0028_b690,
+            update_entity_world: 0x01cc_8570,
+            get_phys_sync_comp: 0x050b_b780,
+            commit_phys_sync: 0x0208_0950,
+            set_entity_damage_proof: 0x0157_b6c0,
+            get_ped_health_comp: 0x01a5_96c0,
+            health_comp_set_health: 0x0186_a850,
+            is_ped_dead: 0x04e3_fa30,
+            set_ped_ai_flee_flags: 0x02b8_38d0,
+            clear_ped_tasks_immediately: 0x044f_75d0,
+            get_ped_weapon_mgr: 0x051c_ada0,
+            get_current_weapon: 0x0509_75b0,
+            give_weapon_to_ped: 0x04aa_9650,
+            give_weapon_inner: 0x019b_0140,
+            equip_ped_weapon: 0x04aa_2e50,
+            warp_ped_into_vehicle: 0x0162_8870,
+            ped_detach_from_vehicle: 0x0078_d0c0,
+            veh_set_siren: 0x00b4_0850,
+            get_wanted_component: 0x04f6_8b80,
+            set_wanted_level: 0x0236_7480,
+            clock_set_time: 0x0301_3920,
+            force_weather: 0x0237_0db0,
+            is_ped_protag_male: 0x04b3_1a90,
+            is_ped_protag_female: 0x04b3_1af0,
+            get_player_swap_mgr: 0x0550_6990,
+            change_player_ped_mgr: 0x0284_a940,
+            ped_refresh_post_swap: 0x05cd_08a0,
+            get_post_swap_mgr: 0x051c_c7d0,
+            post_swap_mgr_commit: 0x0044_0170,
+            activate_protag_interactions: 0x01ca_3460,
+            mission_mgr_clear: 0x02b1_c5d0,
+            get_active_mission_hash: 0x0289_e1e0,
+            get_world_height_at_xy: 0x04f4_6f90,
+            give_ped_nm_message: 0x04be_4600,
+            set_ped_can_ragdoll: 0x04be_3170,
+            replenish_ped_health: 0x0151_a5d0,
+            task_combat_ped: 0x044e_a980,
+            task_follow_to_offset: 0x044e_7d90,
+            get_script_handle_for_entity: 0x002a_6520,
+            task_vehicle_chase: 0x044d_b120,
+            task_vehicle_drive_to_coord: 0x044d_8a40,
+            task_hands_up: 0x044e_4910,
+            set_ped_rel_group_hash: 0x04be_0310,
+            ui_game_feed_post: 0x05a7_9f60,
+            audio_is_ambient_speech_playing: 0x03ce_1050,
+            speech_req_init: 0x007d_1e30,
+            speech_req_set_params: 0x02a9_e610,
+            speech_play_ped_direct: 0x0179_9750,
+            speech_req_dtor_inner: 0x003c_9020,
+            speech_req_heap_free: 0x04d9_c130,
+        }
+    }
+}
+
+impl Rvas {
+    /// Carrega defaults da 1.0.2.1 e aplica eventuais overrides encontrados em `coopStuff\rvas.json`.
+    pub fn load_with_overrides(stuff_dir: &Path) -> Self {
+        let mut r = Self::default();
+        let Ok(raw) = fs::read_to_string(stuff_dir.join("rvas.json")) else {
+            return r;
+        };
+        let get_hex = |key: &str| -> Option<usize> {
+            let pat = format!("\"{key}\"");
+            let pos = raw.find(&pat)?;
+            let rest = &raw[pos + pat.len()..];
+            let colon = rest.find(':')?;
+            let after = rest[colon + 1..].trim_start();
+            let q1 = after.find('"')?;
+            let val_rest = &after[q1 + 1..];
+            let q2 = val_rest.find('"')?;
+            let s = val_rest[..q2].trim();
+            let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+            let parsed = usize::from_str_radix(clean, 16).ok()?;
+            (parsed != 0).then_some(parsed)
+        };
+
+        macro_rules! ov {
+            ($field:ident) => {
+                if let Some(v) = get_hex(stringify!($field)) {
+                    r.$field = v;
+                }
+            };
+        }
+        ov!(local_player_ped);
+        ov!(current_vehicle);
+        ov!(ped_pool);
+        ov!(vehicle_pool);
+        ov!(fw_timer_time_scale);
+        ov!(time_scale_max_mode);
+        ov!(world_set_wind_or_scale);
+        ov!(get_wanted_component);
+        ov!(set_wanted_level);
+        ov!(change_player_ped_mgr);
+        ov!(get_player_swap_mgr);
+        r
+    }
+}

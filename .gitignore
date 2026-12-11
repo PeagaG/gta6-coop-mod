@@ -1,0 +1,10 @@
+/target/
+*.zip
+*.dll
+*.pdb
+*.exe
+*.log
+*.sav
+*.bak
+.DS_Store
+Thumbs.db

@@ -1,0 +1,126 @@
+﻿param(
+    [string]$LarpDir = "C:\Larp-Oficial",
+    [string]$RelayHost = "72.60.255.96",
+    [int]$UdpPort = 7777,
+    [int]$HttpPort = 7778,
+    [string]$PlayerName = "",
+    [string]$RoomCode = "",
+    [switch]$SeriesX,
+    [switch]$NoLaunch
+)
+$ErrorActionPreference = 'Stop'
+
+function Get-RoomKeyHex([string]$Code) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Code.Trim().ToLowerInvariant())
+    [uint64]$h = 14695981039346656037
+    [uint64]$prime = 1099511628211
+    foreach ($b in $bytes) {
+        $h = $h -bxor [uint64]$b
+        $h = [uint64](([System.Numerics.BigInteger]::Multiply($h, $prime)) % ([System.Numerics.BigInteger]::Pow(2, 64)))
+    }
+    return $h.ToString("x16")
+}
+
+Write-Host "=====================================================" -ForegroundColor Cyan
+Write-Host "  GTA VI CO-OP - ENTRAR NO MUNDO DO HOST (2o PLAYER)" -ForegroundColor Cyan
+Write-Host "=====================================================" -ForegroundColor Cyan
+
+try {
+    $Salas = Invoke-RestMethod -Uri "http://${RelayHost}:${HttpPort}/salas" -TimeoutSec 4
+    if ($Salas -and $Salas.Count -gt 0) {
+        Write-Host "`nSalas publicas ativas agora:" -ForegroundColor Green
+        foreach ($s in $Salas) {
+            $svTag = if ($s.tem_save) { "SAVE OK ($($s.save_kb) KB, Host=$($s.host_protag))" } else { "sem save" }
+            Write-Host "  - $($s.sala) | Host: $($s.host) | [$($s.online)/$($s.max)] | $svTag"
+        }
+        Write-Host ""
+    }
+} catch {}
+
+if (-not $PlayerName) { $PlayerName = Read-Host "Seu nome no Co-op (ex.: Amigo)" }
+if (-not $PlayerName) { $PlayerName = "Amigo" }
+if (-not $RoomCode)   { $RoomCode   = Read-Host "Codigo da sala do Host (ex.: vice6)" }
+if (-not $RoomCode)   { $RoomCode   = "vice6" }
+
+$RoomKey = Get-RoomKeyHex $RoomCode
+$DownloadUrl = "http://${RelayHost}:${HttpPort}/save/${RoomKey}"
+$ZipPath = Join-Path $env:TEMP "gta6_join_save_$RoomKey.zip"
+if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+
+Write-Host "[1/4] Baixando o Save do Host ($DownloadUrl)..." -ForegroundColor Yellow
+$WebResp = Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -PassThru -UseBasicParsing
+$HostProtag = "$($WebResp.Headers['X-Host-Protag'])".Trim().ToLowerInvariant()
+if ($HostProtag -notin @("jason","lucia")) { $HostProtag = "jason" }
+$MyProtag = if ($HostProtag -eq "jason") { "lucia" } else { "jason" }
+Write-Host "      Save recebido! Host esta de '$HostProtag' -> voce entrara como '$MyProtag'!" -ForegroundColor Green
+
+# Isolamento TOTAL do save solo: sessao Co-op usa LARP_DATA_DIR separado!
+$CoopDataRoot = Join-Path $LarpDir "data_coop_session"
+$CoopTitleDir = Join-Path $CoopDataRoot "7952987A"
+if (Test-Path -LiteralPath $CoopTitleDir) {
+    Remove-Item -LiteralPath $CoopTitleDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $CoopTitleDir | Out-Null
+
+Write-Host "[2/4] Montando pasta isolada da sessao ($CoopDataRoot) — seu save solo NAO sera tocado..." -ForegroundColor Yellow
+Expand-Archive -Path $ZipPath -DestinationPath $CoopTitleDir -Force
+Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+
+# Preserva settings.ini grafico do PC do amigo (resolucao/DLSS/VRAM proprios)
+$SoloSettings = Join-Path $LarpDir "data\7952987A\settings.ini"
+if (Test-Path -LiteralPath $SoloSettings) {
+    Copy-Item -LiteralPath $SoloSettings -Destination (Join-Path $CoopTitleDir "settings.ini") -Force
+}
+$SoloStorage = Join-Path $LarpDir "data\7952987A\storage"
+$CoopStorage = Join-Path $CoopTitleDir "storage"
+if (-not (Test-Path -LiteralPath $CoopStorage)) {
+    New-Item -ItemType Directory -Force -Path $CoopStorage | Out-Null
+}
+
+$StuffDir = Join-Path $LarpDir "bin\coopStuff"
+New-Item -ItemType Directory -Force -Path $StuffDir | Out-Null
+$JoinJson = @{
+    role             = "client"
+    relay            = "${RelayHost}:${UdpPort}"
+    room             = $RoomCode
+    room_key         = $RoomKey
+    name             = $PlayerName
+    public_room_name = ""
+    target_protag    = $MyProtag
+} | ConvertTo-Json -Depth 3
+Set-Content -LiteralPath (Join-Path $StuffDir "coop_join.json") -Value $JoinJson -Encoding UTF8
+
+# Injeta LARP_DATA_DIR isolado via user.ps1 temporario e restaura automaticamente ao sair do jogo
+$UserPs1 = Join-Path $LarpDir "user.ps1"
+$UserPs1Bak = Join-Path $LarpDir "user.ps1.coop_bak"
+$HadUserPs1 = Test-Path -LiteralPath $UserPs1
+if ($HadUserPs1) {
+    Copy-Item -LiteralPath $UserPs1 -Destination $UserPs1Bak -Force
+}
+
+$OverrideLine = "`$env:LARP_DATA_DIR = '$CoopDataRoot'"
+if ($HadUserPs1) {
+    Add-Content -LiteralPath $UserPs1 -Value "`r`n# [GTA6-COOP-TEMP]`r`n$OverrideLine"
+} else {
+    Set-Content -LiteralPath $UserPs1 -Value "# [GTA6-COOP-TEMP]`r`n$OverrideLine" -Encoding UTF8
+}
+
+Write-Host "[3/4] Iniciando LarpCity no mundo do Host (como $MyProtag)..." -ForegroundColor Cyan
+try {
+    if (-not $NoLaunch) {
+        $Launcher = Join-Path $LarpDir "bin\launch.ps1"
+        if ($SeriesX) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $Launcher
+        } else {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $Launcher -SeriesS
+        }
+    }
+} finally {
+    Write-Host "[4/4] Restaurando configuracao solo do LarpCity..." -ForegroundColor Yellow
+    if ($HadUserPs1 -and (Test-Path -LiteralPath $UserPs1Bak)) {
+        Move-Item -LiteralPath $UserPs1Bak -Destination $UserPs1 -Force
+    } elseif (-not $HadUserPs1 -and (Test-Path -LiteralPath $UserPs1)) {
+        Remove-Item -LiteralPath $UserPs1 -Force
+    }
+    Write-Host "      Seu save solo em C:\Larp-Oficial\data continua 100% intacto!" -ForegroundColor Green
+}
