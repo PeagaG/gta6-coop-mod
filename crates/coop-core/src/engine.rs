@@ -105,6 +105,41 @@ unsafe fn rd<T: Copy>(addr: usize) -> T {
     unsafe { std::ptr::read_unaligned(addr as *const T) }
 }
 
+unsafe extern "system" {
+    fn ReadProcessMemory(
+        proc_h: *mut c_void,
+        base: *const c_void,
+        buf: *mut c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+}
+
+/// Leitura que falha em vez de derrubar o jogo (usada so no diagnostico de veiculos).
+fn read_guarded(addr: usize, len: usize) -> Option<Vec<u8>> {
+    if !(MIN_USER_PTR..MAX_USER_PTR).contains(&addr) {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let mut got = 0usize;
+    // SAFETY: ReadProcessMemory no proprio processo devolve erro em pagina invalida.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const c_void,
+            buf.as_mut_ptr().cast(),
+            len,
+            &mut got,
+        )
+    };
+    (ok != 0 && got == len).then_some(buf)
+}
+
+fn read_guarded_u64(addr: usize) -> Option<u64> {
+    read_guarded(addr, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
 #[inline]
 unsafe fn wr<T: Copy>(addr: usize, val: T) {
     // SAFETY: chamador garante endereco gravavel na main thread.
@@ -119,7 +154,11 @@ pub fn unpack_sector_pos(raw: [u32; 4]) -> [f32; 3] {
     let z = f32::from_bits(raw[2]);
     let sec_x = (raw[3] & 0xFFFF) as u16 as i16;
     let sec_y = ((raw[3] >> 16) & 0xFFFF) as u16 as i16;
-    [lx + f32::from(sec_x) * 32.0, ly + f32::from(sec_y) * 32.0, z]
+    [
+        lx + f32::from(sec_x) * 32.0,
+        ly + f32::from(sec_y) * 32.0,
+        z,
+    ]
 }
 
 /// Codifica `[world_x, world_y, world_z]` no formato de setor de 32m do RAGE 9.
@@ -309,7 +348,12 @@ impl GameEngine {
             {
                 return None;
             }
-            Some(EntityBasis { right, fwd, up, pos })
+            Some(EntityBasis {
+                right,
+                fwd,
+                up,
+                pos,
+            })
         }
     }
 
@@ -346,10 +390,9 @@ impl GameEngine {
         {
             return false;
         }
-        let (Some(ped_h), Some(ldr_h)) = (
-            self.get_script_handle(ped),
-            self.get_script_handle(leader),
-        ) else {
+        let (Some(ped_h), Some(ldr_h)) =
+            (self.get_script_handle(ped), self.get_script_handle(leader))
+        else {
             return false;
         };
         let off_v = Vec4A([offset_local[0], offset_local[1], offset_local[2], 0.0]);
@@ -381,10 +424,9 @@ impl GameEngine {
         {
             return false;
         }
-        let (Some(ped_h), Some(tgt_h)) = (
-            self.get_script_handle(ped),
-            self.get_script_handle(target),
-        ) else {
+        let (Some(ped_h), Some(tgt_h)) =
+            (self.get_script_handle(ped), self.get_script_handle(target))
+        else {
             return false;
         };
         // SAFETY: ABI verificada 6-arg `TASK_COMBAT_PED(&ped_h, &tgt_h, 0, 16, 120000, 0)`.
@@ -486,7 +528,11 @@ impl GameEngine {
         let lead_s = if speed > 0.6 { 0.45 } else { 0.0 };
         let lead_x = (vel[0] * lead_s).clamp(-3.0, 3.0);
         let lead_y = (vel[1] * lead_s).clamp(-3.0, 3.0);
-        let goal = [target_pos[0] + lead_x, target_pos[1] + lead_y, target_pos[2]];
+        let goal = [
+            target_pos[0] + lead_x,
+            target_pos[1] + lead_y,
+            target_pos[2],
+        ];
 
         let mbr = if err_xy > 4.5 || speed >= 4.2 {
             3.0
@@ -556,7 +602,11 @@ impl GameEngine {
             let max = rd::<f32>(comp + self.rvas.health_comp_max_off);
             (
                 if cur.is_finite() { cur } else { 100.0 },
-                if max.is_finite() && max > 1.0 { max } else { 100.0 },
+                if max.is_finite() && max > 1.0 {
+                    max
+                } else {
+                    100.0
+                },
             )
         }
     }
@@ -690,8 +740,14 @@ impl GameEngine {
             }
             let heap_cap = u16::from_le_bytes([req.0[0xe2], req.0[0xe3]]);
             let heap_ptr = u64::from_le_bytes([
-                req.0[0xd8], req.0[0xd9], req.0[0xda], req.0[0xdb],
-                req.0[0xdc], req.0[0xdd], req.0[0xde], req.0[0xdf],
+                req.0[0xd8],
+                req.0[0xd9],
+                req.0[0xda],
+                req.0[0xdb],
+                req.0[0xdc],
+                req.0[0xdd],
+                req.0[0xde],
+                req.0[0xdf],
             ]);
             if heap_cap != 0 && heap_ptr > 0x10000 && self.rvas.speech_req_heap_free != 0 {
                 let free_fn: extern "system" fn(u64) =
@@ -1101,13 +1157,67 @@ impl GameEngine {
     }
 
     /// Aplica dano de tiro remoto (`CoopEvent::Shot`) no NPC mais proximo do ponto de impacto.
-    pub fn apply_shot_impact_near(
+    /// Acha o primeiro NPC vivo ao longo da linha do tiro (camera -> impacto) do parceiro.
+    /// O raycast do Cliente costuma atravessar o NPC replicado e bater na parede atras dele,
+    /// entao procurar so perto do impacto erra o alvo.
+    pub fn apply_shot_along_ray(
         &self,
-        target_pos: [f32; 3],
+        origin: [f32; 3],
+        target: [f32; 3],
         damage: i32,
         exclude_ptrs: &[usize],
     ) -> bool {
-        self.apply_remote_hit_to_npc(0, target_pos, damage, false, exclude_ptrs)
+        const HIT_RADIUS: f32 = 1.4;
+        const IMPACT_RADIUS: f32 = 2.5;
+        const MAX_RANGE: f32 = 150.0;
+        let dir = [
+            target[0] - origin[0],
+            target[1] - origin[1],
+            target[2] - origin[2],
+        ];
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if !len.is_finite() || len < 0.5 {
+            return false;
+        }
+        let u = [dir[0] / len, dir[1] / len, dir[2] / len];
+        let reach = len.min(MAX_RANGE) + 1.0;
+
+        let mut best: Option<(usize, f32)> = None;
+        self.iter_pool(self.rvas.ped_pool, |ent| {
+            if exclude_ptrs.contains(&ent) {
+                return;
+            }
+            let Some((p, _)) = self.entity_pos_heading(ent) else {
+                return;
+            };
+            let rel = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+            let t = rel[0] * u[0] + rel[1] * u[1] + rel[2] * u[2];
+            let score = if (0.5..=reach).contains(&t) {
+                let perp = [rel[0] - u[0] * t, rel[1] - u[1] * t, rel[2] - u[2] * t];
+                let d2 = perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2];
+                if d2 > HIT_RADIUS * HIT_RADIUS {
+                    return;
+                }
+                t
+            } else if dist_sq(p, target) <= IMPACT_RADIUS * IMPACT_RADIUS {
+                len
+            } else {
+                return;
+            };
+            if self.ped_health(ent).0 <= 0.5 {
+                return;
+            }
+            if best.is_none_or(|(_, bt)| score < bt) {
+                best = Some((ent, score));
+            }
+        });
+        let Some((victim, _)) = best else {
+            return false;
+        };
+        let (cur, _) = self.ped_health(victim);
+        let next = (cur - damage as f32).max(0.0);
+        self.set_ped_health(victim, next);
+        next <= 0.5
     }
 
     pub fn detect_protag(&self, ped: usize) -> Protag {
@@ -1188,14 +1298,29 @@ impl GameEngine {
         unsafe {
             let (s, c) = heading.sin_cos();
             let mat = Mat44([
-                c, s, 0.0, 0.0,
-                -s, c, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                pos[0], pos[1], pos[2] + 0.05, 0.0,
+                c,
+                s,
+                0.0,
+                0.0,
+                -s,
+                c,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                pos[0],
+                pos[1],
+                pos[2] + 0.05,
+                0.0,
             ]);
             let mut params = PedCreationParams::default();
-            let ctor: extern "system" fn(*mut PedCreationParams, *const u32, *const Mat44) -> *mut u8 =
-                std::mem::transmute(self.base + self.rvas.ped_params_ctor);
+            let ctor: extern "system" fn(
+                *mut PedCreationParams,
+                *const u32,
+                *const Mat44,
+            ) -> *mut u8 = std::mem::transmute(self.base + self.rvas.ped_params_ctor);
             let _ = ctor(&mut params, &model_id, &mat);
             params.raw[0x00..0x02].copy_from_slice(&1u16.to_le_bytes());
             params.raw[0x04..0x08].copy_from_slice(&7u32.to_le_bytes());
@@ -1308,14 +1433,22 @@ impl GameEngine {
                 return 0;
             }
             let model_id = rd::<u32>(mi + 0x5c);
-            let lookup: extern "system" fn(*mut MetaPedOutfitHandle, u32, u32) -> *mut MetaPedOutfitHandle =
+            let lookup: extern "system" fn(
+                *mut MetaPedOutfitHandle,
+                u32,
+                u32,
+            ) -> *mut MetaPedOutfitHandle =
                 std::mem::transmute(self.base + self.rvas.lookup_metaped_outfit);
             let mut oh = MetaPedOutfitHandle::default();
             if preferred_outfit_hash != 0 {
                 lookup(&mut oh, model_id, preferred_outfit_hash);
             }
             if oh.outfit_hash == 0 {
-                let pick: extern "system" fn(*mut MetaPedOutfitHandle, u32, *const u8) -> *mut MetaPedOutfitHandle =
+                let pick: extern "system" fn(
+                    *mut MetaPedOutfitHandle,
+                    u32,
+                    *const u8,
+                ) -> *mut MetaPedOutfitHandle =
                     std::mem::transmute(self.base + self.rvas.pick_random_metaped_outfit);
                 pick(&mut oh, model_id, std::ptr::null());
             }
@@ -1670,7 +1803,14 @@ impl GameEngine {
                         continue;
                     }
                     let mut tx_out: u32 = 0;
-                    add_direct(inv, &mut tx_out, item_hash, qty, reason, notify_flags.as_ptr());
+                    add_direct(
+                        inv,
+                        &mut tx_out,
+                        item_hash,
+                        qty,
+                        reason,
+                        notify_flags.as_ptr(),
+                    );
                     if tx_out != 0 && (invalid_tx == 0 || tx_out != invalid_tx) {
                         return true;
                     }
@@ -1716,7 +1856,11 @@ impl GameEngine {
                 return false;
             }
             let model_id = rd::<u32>(mi + 0x5c);
-            let lookup: extern "system" fn(*mut MetaPedOutfitHandle, u32, u32) -> *mut MetaPedOutfitHandle =
+            let lookup: extern "system" fn(
+                *mut MetaPedOutfitHandle,
+                u32,
+                u32,
+            ) -> *mut MetaPedOutfitHandle =
                 std::mem::transmute(self.base + self.rvas.lookup_metaped_outfit);
             let mut oh = MetaPedOutfitHandle::default();
             lookup(&mut oh, model_id, self.rvas.metaped_bag_body_loot_0);
@@ -1886,7 +2030,9 @@ impl GameEngine {
             if model != 0 && self.entity_model_hash64(ent) != model {
                 return;
             }
-            let Some((p, _)) = self.entity_pos_heading(ent) else { return };
+            let Some((p, _)) = self.entity_pos_heading(ent) else {
+                return;
+            };
             let d2 = dist_sq(pos, p);
             if d2 <= max_d2 && best.is_none_or(|(_, bd)| d2 < bd) {
                 best = Some((ent, d2));
@@ -1899,7 +2045,11 @@ impl GameEngine {
         if cur <= 0.5 {
             return false;
         }
-        let next = if lethal { 0.0 } else { (cur - damage as f32).max(0.0) };
+        let next = if lethal {
+            0.0
+        } else {
+            (cur - damage as f32).max(0.0)
+        };
         self.set_ped_health(target, next);
         next <= 0.5
     }
@@ -1922,7 +2072,9 @@ impl GameEngine {
             if self.read_ped_vehicle_ptr(ent).is_some() {
                 return;
             }
-            let Some((pos, heading)) = self.entity_pos_heading(ent) else { return };
+            let Some((pos, heading)) = self.entity_pos_heading(ent) else {
+                return;
+            };
             let d2 = dist_sq(origin, pos);
             if d2 > max_d2 {
                 return;
@@ -1952,7 +2104,11 @@ impl GameEngine {
         });
 
         cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        cands.into_iter().take(max_count).map(|(_, _, s)| s).collect()
+        cands
+            .into_iter()
+            .take(max_count)
+            .map(|(_, _, s)| s)
+            .collect()
     }
 
     /// Ajusta a altura Z de um ped a pe usando `WorldProbe` raycast para colar os pes no chao
@@ -2177,6 +2333,122 @@ impl GameEngine {
             f(hash64);
         }
         true
+    }
+
+    /// Radio que o jogador local esta ouvindo: `(estacao, faixa, posicao)`; `None` se desligada.
+    pub fn radio_now(&self) -> Option<(u8, u32, f32)> {
+        // SAFETY: corpos das natives de radio da 1.0.2.1 (so leem o gerenciador de audio).
+        unsafe {
+            let get: extern "system" fn() -> i32 =
+                std::mem::transmute(self.base + self.rvas.radio_get_station);
+            let st = get();
+            if !(0..0xFF).contains(&st) {
+                return None;
+            }
+            let (track, time) = self.radio_track(st);
+            Some((st as u8, track, time))
+        }
+    }
+
+    fn radio_track(&self, station: i32) -> (u32, f32) {
+        // SAFETY: `radio_track_id(out, estacao)` e `radio_track_time(estacao) -> f32`.
+        unsafe {
+            let id: extern "system" fn(*mut u32, i32) =
+                std::mem::transmute(self.base + self.rvas.radio_track_id);
+            let tm: extern "system" fn(i32) -> f32 =
+                std::mem::transmute(self.base + self.rvas.radio_track_time);
+            let mut track = 0u32;
+            id(&mut track, station);
+            (track, tm(station))
+        }
+    }
+
+    pub fn radio_set_station(&self, station: u8) {
+        // SAFETY: `SET_RADIO_TO_STATION_INDEX`: so grava a estacao pedida se o jogador existir.
+        unsafe {
+            let f: extern "system" fn(i32) =
+                std::mem::transmute(self.base + self.rvas.radio_set_station);
+            f(i32::from(station));
+        }
+    }
+
+    /// Alinha a faixa da estacao com o tempo do parceiro (so quando e a mesma musica).
+    pub fn radio_align(&self, station: u8, track: u32, time: f32) -> bool {
+        let (my_track, my_time) = self.radio_track(i32::from(station));
+        if my_track == 0 || my_track != track || !time.is_finite() || !my_time.is_finite() {
+            return false;
+        }
+        let delta = time - my_time;
+        if delta.abs() < 2.5 {
+            return false;
+        }
+        // SAFETY: pulo relativo na estacao (`estacao+0x3a8 += delta`).
+        unsafe {
+            let f: extern "system" fn(i32, f32) -> u8 =
+                std::mem::transmute(self.base + self.rvas.radio_skip_time);
+            f(i32::from(station), delta) != 0
+        }
+    }
+
+    /// Captura o objeto do veiculo e todos os seus componentes ECS em texto (uma linha por bloco),
+    /// para comparar antes/depois de pintar e achar onde ficam cor e plotagem.
+    pub fn dump_vehicle_components(&self, veh: usize) -> Option<String> {
+        use std::fmt::Write as _;
+        if !self.is_vehicle_live(veh) {
+            return None;
+        }
+        let hex = |b: &[u8]| {
+            b.iter()
+                .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+                    let _ = write!(s, "{x:02x}");
+                    s
+                })
+        };
+        let handle = u32::from_le_bytes(read_guarded(veh + 0x9c, 4)?.try_into().ok()?);
+        let mut out = format!(
+            "veh={veh:#x} model={:#018x} handle={handle:#x}\n",
+            self.entity_model_hash64(veh)
+        );
+        if let Some(b) = read_guarded(veh, 0x1000) {
+            let _ = writeln!(out, "E 4096 {}", hex(&b));
+        }
+        if handle & 0x003e_0000 != 0x0004_0000 {
+            let _ = writeln!(out, "# handle fora do tipo 0x40000; sem componentes");
+            return Some(out);
+        }
+        let width = u32::from_le_bytes(
+            read_guarded(self.base + self.rvas.veh_ecs_row_width, 4)?
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let table = read_guarded_u64(self.base + self.rvas.veh_ecs_table)? as usize;
+        let pools = read_guarded_u64(self.base + self.rvas.veh_ecs_pools)? as usize;
+        let row = (handle as usize & 0x1ffff) * width;
+        for slot in 0..width.min(64) {
+            let Some(idx) =
+                read_guarded(table + (row + slot) * 2, 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+            else {
+                continue;
+            };
+            if idx == 0xffff {
+                continue;
+            }
+            let Some(base) = read_guarded_u64(pools + 0x10 * slot) else {
+                continue;
+            };
+            let Some(stride) = read_guarded_u64(pools + 0x10 * slot + 8) else {
+                continue;
+            };
+            if stride == 0 || stride > 0x4000 {
+                let _ = writeln!(out, "# S{slot} idx={idx} stride={stride:#x} ignorado");
+                continue;
+            }
+            let addr = base as usize + idx as usize * stride as usize;
+            if let Some(b) = read_guarded(addr, stride as usize) {
+                let _ = writeln!(out, "S{slot} {stride} {}", hex(&b));
+            }
+        }
+        Some(out)
     }
 
     pub fn spawn_explosion(&self, pos: [f32; 3], tag: i32) {

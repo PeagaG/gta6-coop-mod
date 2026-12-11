@@ -9,6 +9,7 @@
 
 use crate::config::{CoopConfig, RolePref, log_core};
 use crate::engine::{GameEngine, LocalSnapshot, LocoState, dist_sq};
+use crate::explosion_hook;
 use crate::heist::{HeistKind, HeistManager};
 use crate::input::{
     GamepadTracker, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
@@ -35,6 +36,7 @@ const VK_NEXT: i32 = 0x22; // PageDown: Cumprimentar / Falar (NPC responde!)
 const VK_END: i32 = 0x23;
 const VK_E: i32 = 0x45; // E: Pegar bolsa/espolio/joia sincronizada no chao
 const VK_F: i32 = 0x46; // F: Carona Natural no carro do amigo (junto com Y/Triangulo do controle!)
+const VK_F8: i32 = 0x77;
 const VK_F11: i32 = 0x7A;
 const VK_F12: i32 = 0x7B;
 
@@ -145,6 +147,12 @@ pub struct CoopSession {
     gamepad: GamepadTracker,
     f11_prev: bool,
     f12_prev: bool,
+    f8_prev: bool,
+    last_radio_sent: Instant,
+    last_radio_apply: Instant,
+    /// Ultima radio recebida de cada parceiro: `(quando, estacao, faixa, posicao)`.
+    peer_radio: HashMap<u8, (Instant, u8, u32, f32)>,
+    veh_dump_seq: u32,
     end_prev: bool,
     pgup_prev: bool,
     pgdn_prev: bool,
@@ -164,6 +172,7 @@ pub struct CoopSession {
     pending_speech_reply: Option<(usize, u8, Instant)>,
     last_weather_applied: u32,
     last_wanted_applied: u8,
+    last_wanted_push: Instant,
     shared_slowmo_target: f32,
     prev_local_sample: Option<([f32; 3], Instant)>,
     local_vel: [f32; 3],
@@ -172,7 +181,7 @@ pub struct CoopSession {
 impl CoopSession {
     pub fn new(game_base: usize, cfg: CoopConfig, rvas: crate::rvas::Rvas) -> Self {
         // Inicia SEMPRE em Modo Solo seguro (sem conectar automaticamente no boot!).
-        // O jogador so entra em rede quando clicar em "Criar Sala" ou "Entrar na Sala" pelo [F5 / LB+RB].
+        // O jogador so entra em rede quando clicar em "Criar Sala" ou "Entrar na Sala" pelo [F5].
         log_core(
             &cfg.stuff_dir,
             &format!(
@@ -213,12 +222,17 @@ impl CoopSession {
             public_rooms: Vec::new(),
             rooms_rx,
             toast: Some((
-                "GTA VI Co-op v1.4.5 (Modo Solo)! [F5 / LB+RB] Criar ou Entrar em Sala".into(),
+                "GTA VI Co-op v1.4.6 (Modo Solo)! [F5] Criar ou Entrar em Sala".into(),
                 now,
             )),
             gamepad: GamepadTracker::default(),
             f11_prev: false,
             f12_prev: false,
+            f8_prev: false,
+            last_radio_sent: now,
+            last_radio_apply: now,
+            peer_radio: HashMap::new(),
+            veh_dump_seq: 0,
             end_prev: false,
             pgup_prev: false,
             pgdn_prev: false,
@@ -237,6 +251,7 @@ impl CoopSession {
             pending_speech_reply: None,
             last_weather_applied: 0,
             last_wanted_applied: 0,
+            last_wanted_push: now,
             shared_slowmo_target: 1.0,
             prev_local_sample: None,
             local_vel: [0.0; 3],
@@ -311,7 +326,10 @@ impl CoopSession {
                 ..HudSnapshot::default()
             };
             self.ui = Some(OverlayUi::start(initial_hud));
-            log_core(&self.cfg.stuff_dir, "OverlayUi iniciado apos carga do mundo (SwapChain seguro).");
+            log_core(
+                &self.cfg.stuff_dir,
+                "OverlayUi iniciado apos carga do mundo (SwapChain seguro).",
+            );
         }
 
         // Processa lista de salas recebida em segundo plano (GET /salas)
@@ -329,6 +347,13 @@ impl CoopSession {
         if now.duration_since(self.last_hud_push) >= HUD_PUSH_INTERVAL {
             self.last_hud_push = now;
             self.push_hud_snapshot(local_opt.as_ref());
+        }
+
+        if key_pressed(VK_F8, &mut self.f8_prev)
+            && is_key_down(VK_CONTROL)
+            && let Some(l) = local_opt.as_ref()
+        {
+            self.capture_vehicle_dump(l);
         }
 
         if !self.active || self.engine.is_paused() {
@@ -378,7 +403,8 @@ impl CoopSession {
             if self.cfg.anti_slowmo && !self.cfg.shared_slowmo {
                 self.engine.enforce_realtime_clock();
             } else if self.cfg.shared_slowmo && self.shared_slowmo_target < 0.98 {
-                self.engine.apply_shared_timescale(self.shared_slowmo_target);
+                self.engine
+                    .apply_shared_timescale(self.shared_slowmo_target);
             }
         }
 
@@ -413,9 +439,9 @@ impl CoopSession {
                         keep.push(r.ped_ptr);
                     }
                 }
-                let _ = self
-                    .engine
-                    .purge_local_ambient_peds(local.pos, self.cfg.npc_radius, &keep, 6);
+                let _ =
+                    self.engine
+                        .purge_local_ambient_peds(local.pos, self.cfg.npc_radius, &keep, 6);
             }
             if !host_alive && !self.npc_slots.is_empty() {
                 self.cleanup_replicated_entities();
@@ -439,6 +465,8 @@ impl CoopSession {
             self.step_natural_ride(&local);
             self.step_hotkeys(now, &local);
             self.step_local_shooting(now, &local, &sc_now);
+            self.step_local_explosions();
+            self.step_radio_sync(now, &local);
             self.step_speech_sync(now, &local);
             self.step_world_drops(now, &local);
         }
@@ -725,7 +753,9 @@ impl CoopSession {
                         if self.engine.try_switch_protag(next) {
                             self.set_toast(format!("Personagem trocado para {next:?}!"));
                         } else {
-                            self.set_toast(format!("Carregando modelo {next:?}... tente novamente em 2s."));
+                            self.set_toast(format!(
+                                "Carregando modelo {next:?}... tente novamente em 2s."
+                            ));
                         }
                     }
                 }
@@ -733,7 +763,11 @@ impl CoopSession {
                     self.cfg.anti_slowmo = !self.cfg.anti_slowmo;
                     self.set_toast(format!(
                         "Anti-Slow-Mo (Roda Armas/Foco): {}",
-                        if self.cfg.anti_slowmo { "ON (1.0x)" } else { "OFF" }
+                        if self.cfg.anti_slowmo {
+                            "ON (1.0x)"
+                        } else {
+                            "OFF"
+                        }
                     ));
                 }
                 UiAction::ToggleSharedSlowMo => {
@@ -766,7 +800,11 @@ impl CoopSession {
                     }
                     self.set_toast(format!(
                         "Suprimir Populacao Cliente: {}",
-                        if self.cfg.suppress_client_population { "ON" } else { "OFF" }
+                        if self.cfg.suppress_client_population {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
                     ));
                 }
                 UiAction::SetWanted(stars) => {
@@ -809,21 +847,37 @@ impl CoopSession {
                 UiAction::ToggleDuffelBag => {
                     if let Some(l) = local {
                         self.local_has_duffel = !self.local_has_duffel;
-                        let _ = self.engine.set_ped_duffel_bag(l.ped_ptr, self.local_has_duffel);
+                        let _ = self
+                            .engine
+                            .set_ped_duffel_bag(l.ped_ptr, self.local_has_duffel);
                         self.set_toast(format!(
                             "Bolsa de Assalto nas costas: {}",
-                            if self.local_has_duffel { "EQUIPADA" } else { "REMOVIDA" }
+                            if self.local_has_duffel {
+                                "EQUIPADA"
+                            } else {
+                                "REMOVIDA"
+                            }
                         ));
                     }
                 }
                 UiAction::DropCashBag => {
                     if let Some(l) = local {
-                        self.drop_shared_loot(l, ITEM_BAG_OF_CASH, 5000, "Bolsa de Dinheiro ($5.000)");
+                        self.drop_shared_loot(
+                            l,
+                            ITEM_BAG_OF_CASH,
+                            5000,
+                            "Bolsa de Dinheiro ($5.000)",
+                        );
                     }
                 }
                 UiAction::DropJewelryLoot => {
                     if let Some(l) = local {
-                        self.drop_shared_loot(l, ITEM_JEWELRY, 2500, "Espolio de Joias/Ouro ($2.500)");
+                        self.drop_shared_loot(
+                            l,
+                            ITEM_JEWELRY,
+                            2500,
+                            "Espolio de Joias/Ouro ($2.500)",
+                        );
                     }
                 }
             }
@@ -832,7 +886,9 @@ impl CoopSession {
 
     fn push_hud_snapshot(&self, local: Option<&LocalSnapshot>) {
         let Some(ui) = &self.ui else { return };
-        let Ok(mut st) = ui.state.try_lock() else { return };
+        let Ok(mut st) = ui.state.try_lock() else {
+            return;
+        };
         st.active = self.active;
         st.show_hud = self.show_hud;
         st.show_nametags = self.show_nametags;
@@ -879,15 +935,15 @@ impl CoopSession {
             .collect();
         st.sky_banner = self.sky.as_ref().map(SkyTransition::banner_text);
         st.action_prompt = local.and_then(|l| self.contextual_action_prompt(l));
-        st.downed_secs_left = self.downed_since.map(|t| {
-            REVIVE_BLEEDOUT
-                .saturating_sub(t.elapsed())
-                .as_secs()
-        });
+        st.downed_secs_left = self
+            .downed_since
+            .map(|t| REVIVE_BLEEDOUT.saturating_sub(t.elapsed()).as_secs());
         st.swap_prompt = self.pending_swap_from.and_then(|(_, want, at)| {
             if at.elapsed() < Duration::from_secs(15) {
                 let p = Protag::from_u8(want);
-                Some(format!("Parceiro quer ir de {p:?}! Pressione [F11] para trocar"))
+                Some(format!(
+                    "Parceiro quer ir de {p:?}! Pressione [F11] para trocar"
+                ))
             } else {
                 None
             }
@@ -917,10 +973,16 @@ impl CoopSession {
                 let _ = net.tx.send(NetOut::Event(CoopEvent::SwapProtagAck {
                     sender_slot: self.my_slot(),
                     accepted: ok,
-                    new_host_protag: if self.is_host() { my_new as u8 } else { want_u8 },
+                    new_host_protag: if self.is_host() {
+                        my_new as u8
+                    } else {
+                        want_u8
+                    },
                 }));
             }
-            self.set_toast(format!("Troca aceita (slot {from_slot}): voce agora e {my_new:?}!"));
+            self.set_toast(format!(
+                "Troca aceita (slot {from_slot}): voce agora e {my_new:?}!"
+            ));
             return;
         }
 
@@ -953,9 +1015,7 @@ impl CoopSession {
             && let Some(peer) = self.peers.get(&slot)
         {
             let name = self.peer_display_name(slot, peer.last_state.protag);
-            if peer.veh_ptr != 0
-                && !peer.riding_my_veh
-                && self.engine.is_vehicle_live(peer.veh_ptr)
+            if peer.veh_ptr != 0 && !peer.riding_my_veh && self.engine.is_vehicle_live(peer.veh_ptr)
             {
                 if let Some(seat) = self
                     .engine
@@ -972,8 +1032,13 @@ impl CoopSession {
                     peer.last_state.pos[1],
                     peer.last_state.pos[2] + 0.3,
                 ];
-                self.engine
-                    .move_ped(local.ped_ptr, target, [0.0; 3], peer.last_state.heading, true);
+                self.engine.move_ped(
+                    local.ped_ptr,
+                    target,
+                    [0.0; 3],
+                    peer.last_state.heading,
+                    true,
+                );
                 self.set_toast(format!("Teleportado ate {name}!"));
             }
         } else {
@@ -1016,7 +1081,11 @@ impl CoopSession {
                         if !self.is_host() && world_settled {
                             self.apply_host_world_state(&ps, local);
                         }
-                    } else if self.is_host() && world_settled && ps.seq > 60 && ps.wanted > local.wanted {
+                    } else if self.is_host()
+                        && world_settled
+                        && ps.seq > 60
+                        && ps.wanted > local.wanted
+                    {
                         self.engine.set_wanted_level(local.ped_ptr, ps.wanted);
                     }
 
@@ -1078,9 +1147,20 @@ impl CoopSession {
                 self.engine.set_weather(host.weather_hash);
             }
         }
-        if host.wanted != self.last_wanted_applied && host.wanted != local.wanted {
-            self.last_wanted_applied = host.wanted;
-            self.engine.set_wanted_level(local.ped_ptr, host.wanted);
+        // Reaplica enquanto o Cliente estiver abaixo do Host: sem policia nem testemunha local,
+        // o jogo do Cliente zera as estrelas logo depois de uma aplicacao unica.
+        let now = Instant::now();
+        if host.wanted > local.wanted {
+            if host.wanted != self.last_wanted_applied
+                || now.duration_since(self.last_wanted_push) >= Duration::from_millis(1500)
+            {
+                self.last_wanted_applied = host.wanted;
+                self.last_wanted_push = now;
+                self.engine.set_wanted_level(local.ped_ptr, host.wanted);
+            }
+        } else if host.wanted == 0 && local.wanted > 0 && self.last_wanted_applied > 0 {
+            self.last_wanted_applied = 0;
+            self.engine.set_wanted_level(local.ped_ptr, 0);
         }
     }
 
@@ -1181,7 +1261,8 @@ impl CoopSession {
         }
         // Prioridade: se ha um amigo caido muito perto (<= 4 m), Y reanima em vez de entrar em carro
         let near_downed = self.peers.values().any(|p| {
-            (p.last_state.flags & pflags::DOWNED) != 0 && dist_sq(local.pos, p.last_state.pos) <= 16.0
+            (p.last_state.flags & pflags::DOWNED) != 0
+                && dist_sq(local.pos, p.last_state.pos) <= 16.0
         });
         if near_downed && y_edge {
             return;
@@ -1249,9 +1330,27 @@ impl CoopSession {
                 sender_slot: self.my_slot(),
                 weapon,
                 damage: 35,
-                origin,
+                origin: ray_start,
                 target,
             }));
+        }
+    }
+
+    /// Envia as explosoes reais do mundo local (postos, carros, granadas, C4, RPG) capturadas pelo hook.
+    fn step_local_explosions(&mut self) {
+        let batch = explosion_hook::drain_outbox();
+        if batch.is_empty() || self.peers.is_empty() {
+            return;
+        }
+        let sender_slot = self.my_slot();
+        if let Some(net) = &self.net {
+            for (tag, pos) in batch {
+                let _ = net.tx.send(NetOut::Event(CoopEvent::Explosion {
+                    sender_slot,
+                    tag,
+                    pos,
+                }));
+            }
         }
     }
 
@@ -1284,6 +1383,93 @@ impl CoopSession {
         }
     }
 
+    /// Envia a radio do carro (1 Hz) e segue a radio do motorista (de carona) ou do Host.
+    fn step_radio_sync(&mut self, now: Instant, local: &LocalSnapshot) {
+        if self.peers.is_empty() {
+            return;
+        }
+        let mine = self.engine.radio_now();
+        if now.duration_since(self.last_radio_sent) >= Duration::from_secs(1) {
+            self.last_radio_sent = now;
+            let (station, track, time) = mine.unwrap_or((0xFF, 0, 0.0));
+            if let Some(net) = &self.net {
+                let _ = net.tx.send(NetOut::Event(CoopEvent::Radio {
+                    sender_slot: self.my_slot(),
+                    station,
+                    track,
+                    time,
+                }));
+            }
+        }
+
+        let in_car = local.veh_ptr != 0 || self.local_riding.is_some();
+        let source = match self.local_riding {
+            Some((slot, ..)) => Some(slot),
+            None if !self.is_host() => Some(0),
+            None => None,
+        };
+        let Some(source) = source.filter(|_| in_car) else {
+            return;
+        };
+        let Some(&(at, station, track, time)) = self.peer_radio.get(&source) else {
+            return;
+        };
+        let age = now.duration_since(at);
+        if station == 0xFF
+            || age > Duration::from_secs(3)
+            || now.duration_since(self.last_radio_apply) < Duration::from_secs(3)
+        {
+            return;
+        }
+        match mine {
+            Some((my_station, ..)) if my_station == station => {
+                if self
+                    .engine
+                    .radio_align(station, track, time + age.as_secs_f32())
+                {
+                    self.last_radio_apply = now;
+                }
+            }
+            // Sem radio propria (fora do carro ou desligada) o jogo nao tem o que sintonizar.
+            None => {}
+            Some(_) => {
+                self.last_radio_apply = now;
+                self.engine.radio_set_station(station);
+            }
+        }
+    }
+
+    /// [Ctrl+F8] grava `coopStuff\veh_dump_N.txt` com todos os componentes do carro atual.
+    fn capture_vehicle_dump(&mut self, local: &LocalSnapshot) {
+        let veh = if local.veh_ptr != 0 {
+            local.veh_ptr
+        } else {
+            self.engine.read_ped_vehicle_ptr(local.ped_ptr).unwrap_or(0)
+        };
+        let Some(text) = self.engine.dump_vehicle_components(veh) else {
+            self.set_toast("Captura de carro: entre num carro antes de apertar Ctrl+F8.");
+            return;
+        };
+        let (name, path) = loop {
+            self.veh_dump_seq += 1;
+            let name = format!("veh_dump_{}.txt", self.veh_dump_seq);
+            let path = self.cfg.stuff_dir.join(&name);
+            if !path.exists() {
+                break (name, path);
+            }
+        };
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                log_core(
+                    &self.cfg.stuff_dir,
+                    &format!("Captura de carro salva em {name}"),
+                );
+                self.set_toast(format!("Captura do carro salva ({name})."));
+            }
+            Err(e) => self.set_toast(format!("Falha ao salvar {name}: {e}")),
+        }
+    }
+
     /// Faz o personagem falar/xingar com voz real, envia pela rede e agenda resposta do NPC ou Parceiro!
     fn trigger_local_speech(&mut self, now: Instant, local: &LocalSnapshot, category: u8) {
         let ok = self.engine.play_ped_speech(local.ped_ptr, category);
@@ -1310,7 +1496,10 @@ impl CoopSession {
                 exclude.push(p.ped_ptr);
             }
         }
-        if let Some(npc) = self.engine.find_nearest_npc_around(local.pos, 12.0, &exclude) {
+        if let Some(npc) = self
+            .engine
+            .find_nearest_npc_around(local.pos, 12.0, &exclude)
+        {
             self.pending_speech_reply = Some((npc, reply_cat, now + Duration::from_millis(900)));
         }
         let label = match category {
@@ -1380,7 +1569,8 @@ impl CoopSession {
                 .peers
                 .iter()
                 .filter_map(|(&slot, p)| {
-                    if p.veh_ptr == 0 || p.riding_my_veh || !self.engine.is_vehicle_live(p.veh_ptr) {
+                    if p.veh_ptr == 0 || p.riding_my_veh || !self.engine.is_vehicle_live(p.veh_ptr)
+                    {
                         return None;
                     }
                     let (vpos, _) = self.engine.entity_pos_heading(p.veh_ptr)?;
@@ -1443,7 +1633,9 @@ impl CoopSession {
             .map(|(_, m, _, _)| m)
             .unwrap_or(0);
         if model_hash64 != 0 {
-            let _ = self.engine.spawn_object_direct(model_hash64, drop_pos, true);
+            let _ = self
+                .engine
+                .spawn_object_direct(model_hash64, drop_pos, true);
         }
         self.owned_drops.insert(
             drop_id,
@@ -1463,7 +1655,9 @@ impl CoopSession {
                 heading: local.heading,
             }));
         }
-        self.set_toast(format!("{label} jogado no chao! Seu amigo ja pode pegar com [E]."));
+        self.set_toast(format!(
+            "{label} jogado no chao! Seu amigo ja pode pegar com [E]."
+        ));
     }
 
     /// Sincroniza automaticamente qualquer bolsa, arma, joia ou espolio que o jogador dropar no chao
@@ -1490,12 +1684,14 @@ impl CoopSession {
                     self.engine.destroy_object(drop.ptr);
                 }
                 if drop.cash_value > 0 {
-                    let _ = self.engine.give_cash(local.ped_ptr, i64::from(drop.cash_value));
-                }
-                if drop.item_hash != 0 {
                     let _ = self
                         .engine
-                        .give_inventory_item_or_cash(local.ped_ptr, drop.item_hash, 1);
+                        .give_cash(local.ped_ptr, i64::from(drop.cash_value));
+                }
+                if drop.item_hash != 0 {
+                    let _ =
+                        self.engine
+                            .give_inventory_item_or_cash(local.ped_ptr, drop.item_hash, 1);
                 }
                 if let Some(net) = &self.net {
                     let _ = net.tx.send(NetOut::Event(CoopEvent::ObjectPickup {
@@ -1504,7 +1700,10 @@ impl CoopSession {
                     }));
                 }
                 if drop.cash_value > 0 {
-                    self.set_toast(format!("Voce pegou o espolio do chao (+${})!", drop.cash_value));
+                    self.set_toast(format!(
+                        "Voce pegou o espolio do chao (+${})!",
+                        drop.cash_value
+                    ));
                 } else {
                     self.set_toast("Voce pegou o objeto/bolsa do chao!");
                 }
@@ -1607,13 +1806,8 @@ impl CoopSession {
             }
             self.baseline_objects.insert(ptr);
             let drop_id = self.alloc_drop_id();
-            self.owned_drops.insert(
-                drop_id,
-                OwnedDrop {
-                    ptr,
-                    last_pos: pos,
-                },
-            );
+            self.owned_drops
+                .insert(drop_id, OwnedDrop { ptr, last_pos: pos });
             if let Some(net) = &self.net {
                 let _ = net.tx.send(NetOut::Event(CoopEvent::ObjectDrop {
                     sender_slot: self.my_slot(),
@@ -1634,8 +1828,8 @@ impl CoopSession {
                 sender_slot,
                 weapon,
                 damage,
+                origin,
                 target,
-                ..
             } if sender_slot != self.my_slot() => {
                 if let Some(peer) = self.peers.get_mut(&sender_slot) {
                     peer.shot_aim_until = Some((now + Duration::from_millis(450), target));
@@ -1651,7 +1845,8 @@ impl CoopSession {
                             exclude.push(p.ped_ptr);
                         }
                     }
-                    let killed = self.engine.apply_shot_impact_near(
+                    let killed = self.engine.apply_shot_along_ray(
+                        origin,
                         target,
                         i32::from(damage.max(10)),
                         &exclude,
@@ -1690,8 +1885,13 @@ impl CoopSession {
                     self.engine.set_wanted_level(local.ped_ptr, 1);
                 }
             }
-            CoopEvent::Explosion { tag, pos, .. } => {
-                self.engine.spawn_explosion(pos, tag);
+            CoopEvent::Explosion {
+                sender_slot,
+                tag,
+                pos,
+            } if sender_slot != self.my_slot() => {
+                let engine = &self.engine;
+                explosion_hook::replay_remote(pos, || engine.spawn_explosion(pos, tag));
             }
             CoopEvent::HeistState { .. } => {
                 self.heist.apply_remote_event(ev);
@@ -1805,6 +2005,15 @@ impl CoopSession {
                     }
                 }
             }
+            CoopEvent::Radio {
+                sender_slot,
+                station,
+                track,
+                time,
+            } if sender_slot != self.my_slot() => {
+                self.peer_radio
+                    .insert(sender_slot, (now, station, track, time));
+            }
             CoopEvent::ObjectPickup { drop_id, .. } => {
                 if let Some(r) = self.remote_drops.remove(&drop_id)
                     && r.ptr != 0
@@ -1916,7 +2125,14 @@ impl CoopSession {
                     (env.mix.clamp(0.0, 1.0) * 255.0).round() as u8,
                 )
             } else {
-                (local.clock_hour, local.clock_min, 0, local.weather_hash, 0, 0)
+                (
+                    local.clock_hour,
+                    local.clock_min,
+                    0,
+                    local.weather_hash,
+                    0,
+                    0,
+                )
             };
 
         let st = PlayerState {
@@ -2025,7 +2241,11 @@ impl CoopSession {
                     .filter(|p| !used_peds.contains(p));
                 if let Some(ped) = story_ped {
                     self.engine.set_damage_proof(ped, true);
-                    let sh = self.engine.get_script_handle(ped).map(|h| h.0).unwrap_or([0, 0]);
+                    let sh = self
+                        .engine
+                        .get_script_handle(ped)
+                        .map(|h| h.0)
+                        .unwrap_or([0, 0]);
                     peer.ped_ptr = ped;
                     peer.story_owned = true;
                     peer.script_handle = sh;
@@ -2050,10 +2270,12 @@ impl CoopSession {
                         )
                     {
                         self.engine.set_damage_proof(ped, true);
-                        let oh = self
+                        let oh = self.engine.dress_metaped(ped, peer.last_state.outfit_hash);
+                        let sh = self
                             .engine
-                            .dress_metaped(ped, peer.last_state.outfit_hash);
-                        let sh = self.engine.get_script_handle(ped).map(|h| h.0).unwrap_or([0, 0]);
+                            .get_script_handle(ped)
+                            .map(|h| h.0)
+                            .unwrap_or([0, 0]);
                         peer.ped_ptr = ped;
                         peer.story_owned = false;
                         peer.script_handle = sh;
@@ -2175,7 +2397,8 @@ impl CoopSession {
                     if peer.veh_ptr != 0 && !self.engine.is_vehicle_live(peer.veh_ptr) {
                         peer.veh_ptr = 0;
                     }
-                    if peer.veh_ptr == 0 && now.duration_since(self.last_spawn_at) >= SPAWN_COOLDOWN {
+                    if peer.veh_ptr == 0 && now.duration_since(self.last_spawn_at) >= SPAWN_COOLDOWN
+                    {
                         if let Some(veh) = self.engine.find_or_spawn_peer_vehicle(
                             peer.last_state.veh_model,
                             peer.last_state.veh_pos,
@@ -2274,7 +2497,8 @@ impl CoopSession {
                             .shot_aim_until
                             .filter(|(until, _)| now <= *until)
                             .map(|(_, pt)| pt);
-                        let aiming = (peer.last_state.flags & pflags::AIMING) != 0 || shot_aim.is_some();
+                        let aiming =
+                            (peer.last_state.flags & pflags::AIMING) != 0 || shot_aim.is_some();
                         let aim_pt = shot_aim.unwrap_or(peer.last_state.aim_target);
                         let aim = (aiming && aim_pt != [0.0; 3]).then_some((pos, aim_pt));
                         let crouch = (peer.last_state.flags & pflags::CROUCHED) != 0;
@@ -2351,12 +2575,10 @@ impl CoopSession {
                 && let Some(mid) = self.engine.ensure_model_loaded(rep.last_snap.model)
             {
                 let ground_pos = self.engine.snap_ped_pos_to_ground(rep.last_snap.pos);
-                if let Some(ped) = self.engine.spawn_ped_direct(
-                    mid,
-                    ground_pos,
-                    rep.last_snap.heading,
-                    false,
-                ) {
+                if let Some(ped) =
+                    self.engine
+                        .spawn_ped_direct(mid, ground_pos, rep.last_snap.heading, false)
+                {
                     let (base_hp, _) = self.engine.ped_health(ped);
                     rep.ped_ptr = ped;
                     rep.equipped_weapon = 0;
@@ -2387,9 +2609,8 @@ impl CoopSession {
             if rep.last_hp < 0.0 {
                 rep.last_hp = cur_hp;
             } else if cur_hp < rep.last_hp - 1.5 {
-                let player_engaged = sc.shooting
-                    || sc.aiming
-                    || dist_sq(local.pos, rep.last_snap.pos) <= 4.0 * 4.0;
+                let player_engaged =
+                    sc.shooting || sc.aiming || dist_sq(local.pos, rep.last_snap.pos) <= 4.0 * 4.0;
                 if player_engaged {
                     let dmg = (rep.last_hp - cur_hp).clamp(1.0, 500.0) as i32;
                     let lethal = cur_hp <= 0.5 || dmg >= rep.last_snap.hp as i32;
@@ -2447,6 +2668,9 @@ impl CoopSession {
         if let Some(ui) = self.ui.take() {
             ui.stop();
         }
-        log_core(&self.cfg.stuff_dir, "coop_core v1.4.5 encerrado com seguranca.");
+        log_core(
+            &self.cfg.stuff_dir,
+            "coop_core v1.4.6 encerrado com seguranca.",
+        );
     }
 }

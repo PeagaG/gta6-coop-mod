@@ -505,6 +505,13 @@ pub enum CoopEvent {
         sender_slot: u8,
         drop_id: u32,
     },
+    /// Radio do carro de quem envia: estacao (`0xFF` = desligada), id da faixa e posicao nela.
+    Radio {
+        sender_slot: u8,
+        station: u8,
+        track: u32,
+        time: f32,
+    },
 }
 
 impl CoopEvent {
@@ -685,6 +692,19 @@ impl CoopEvent {
                 b.extend_from_slice(&0u16.to_le_bytes());
                 b.extend_from_slice(&drop_id.to_le_bytes());
             }
+            Self::Radio {
+                sender_slot,
+                station,
+                track,
+                time,
+            } => {
+                b.push(14);
+                b.push(sender_slot);
+                b.push(station);
+                b.push(0);
+                b.extend_from_slice(&track.to_le_bytes());
+                b.extend_from_slice(&time.to_le_bytes());
+            }
         }
         b
     }
@@ -767,6 +787,12 @@ impl CoopEvent {
                 sender_slot: b[5],
                 drop_id: u32::from_le_bytes(b[8..12].try_into().unwrap()),
             }),
+            14 if b.len() >= 16 => Some(Self::Radio {
+                sender_slot: b[5],
+                station: b[6],
+                track: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                time: f32_at(12),
+            }),
             _ => None,
         }
     }
@@ -822,7 +848,11 @@ mod tests {
     fn batch_24_entities_fits_under_mtu() {
         let items: Vec<EntitySnap> = (0..MAX_BATCH_ENTITIES)
             .map(|i| EntitySnap {
-                kind: if i % 2 == 0 { ekind::COP_PED } else { ekind::COP_VEHICLE },
+                kind: if i % 2 == 0 {
+                    ekind::COP_PED
+                } else {
+                    ekind::COP_VEHICLE
+                },
                 flags: eflags::SIREN | eflags::IN_COMBAT,
                 hp: 150,
                 model: 0x1000 + i as u64,
@@ -913,6 +943,12 @@ mod tests {
             CoopEvent::ObjectPickup {
                 sender_slot: 1,
                 drop_id: 99,
+            },
+            CoopEvent::Radio {
+                sender_slot: 0,
+                station: 7,
+                track: 0x1234_5678,
+                time: 93.5,
             },
         ];
         for ev in evs {

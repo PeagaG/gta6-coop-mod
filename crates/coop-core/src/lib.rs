@@ -1,7 +1,8 @@
-//! Ponto de entrada C-ABI de `coop_core.dll` v1.4.5 (recarregavel ao vivo pelo `dxgi.dll`).
+//! Ponto de entrada C-ABI de `coop_core.dll` v1.4.6 (recarregavel ao vivo pelo `dxgi.dll`).
 
 mod config;
 mod engine;
+mod explosion_hook;
 mod heist;
 mod input;
 mod net;
@@ -41,10 +42,11 @@ pub unsafe extern "C" fn coop_core_init(
     input::install_hooks();
     let script_ok = script_bridge::install(game_base);
     let sky_ok = sky_cam::install(game_base);
+    let expl_ok = explosion_hook::install(game_base);
     log_core(
         &stuff_dir,
         &format!(
-            "coop_core v1.4.5 inicializado (game_base={game_base:#x}, script_bridge={script_ok}, sky_cam={sky_ok}, anti_slowmo={}, sync_npcs={}, revive={})",
+            "coop_core v1.4.6 inicializado (game_base={game_base:#x}, script_bridge={script_ok}, sky_cam={sky_ok}, explosion_hook={expl_ok}, anti_slowmo={}, sync_npcs={}, revive={})",
             cfg.anti_slowmo, cfg.sync_npcs, cfg.revive_enabled
         ),
     );
@@ -67,6 +69,7 @@ pub extern "C" fn coop_core_tick(_game_base: usize) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn coop_core_shutdown() {
+    explosion_hook::uninstall();
     input::uninstall_hooks();
     sky_cam::uninstall();
     script_bridge::uninstall();

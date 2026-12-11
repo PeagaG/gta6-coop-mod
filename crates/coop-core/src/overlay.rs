@@ -258,7 +258,13 @@ struct MenuItem {
 const TABS: [&str; 4] = ["Salas", "Dupla", "Mundo", "Assaltos"];
 
 fn build_tab_items(tab: usize, s: &HudSnapshot) -> Vec<MenuItem> {
-    let on_off = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
+    let on_off = |b: bool| {
+        if b {
+            "ON".to_string()
+        } else {
+            "OFF".to_string()
+        }
+    };
     match tab {
         0 => {
             let mut v = vec![
@@ -292,7 +298,11 @@ fn build_tab_items(tab: usize, s: &HudSnapshot) -> Vec<MenuItem> {
             });
             v.push(MenuItem {
                 label: "Sair da Sala / Voltar ao Solo".into(),
-                value: if s.active { "[Sair]".into() } else { "SOLO".into() },
+                value: if s.active {
+                    "[Sair]".into()
+                } else {
+                    "SOLO".into()
+                },
                 action: UiAction::LeaveRoomSolo,
             });
             v.push(MenuItem {
@@ -511,7 +521,13 @@ fn draw_text(hdc: *mut c_void, s: &str, l: i32, t: i32, r: i32, b: i32, color: u
     // SAFETY: desenha texto UTF-16 no DC de memoria.
     unsafe {
         SetTextColor(hdc, color);
-        DrawTextW(hdc, w.as_ptr(), (w.len().saturating_sub(1)) as i32, &mut rc, fmt);
+        DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len().saturating_sub(1)) as i32,
+            &mut rc,
+            fmt,
+        );
     }
 }
 
@@ -630,9 +646,54 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
         // SAFETY: cria fontes GDI proporcionais a resolucao (1080p / 1440p / 4K).
         unsafe {
             (
-                CreateFontW(h_title, 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr()),
-                CreateFontW(h_body, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr()),
-                CreateFontW(h_small, 0, 0, 0, FW_BOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr()),
+                CreateFontW(
+                    h_title,
+                    0,
+                    0,
+                    0,
+                    FW_BOLD,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    face.as_ptr(),
+                ),
+                CreateFontW(
+                    h_body,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    face.as_ptr(),
+                ),
+                CreateFontW(
+                    h_small,
+                    0,
+                    0,
+                    0,
+                    FW_BOLD,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    face.as_ptr(),
+                ),
             )
         }
     };
@@ -721,7 +782,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
 
         // Entradas de teclado + Controle Xbox/PS (estilo LarpCity / console):
         // [Home] / [LB+Back] oculta/mostra todo o overlay
-        // [F5] / [LB+RB] / [RB+D-Pad Baixo] abre/fecha o Menu Co-op
+        // [F5] abre/fecha o Menu Co-op
         // Dentro do Menu: D-Pad ou Analogico Esq (com auto-repeat), LB/RB trocam abas, A confirma, B fecha
         let now_ui = Instant::now();
         pad.poll();
@@ -731,7 +792,8 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                 menu_open = false;
             }
         }
-        let toggle_menu = key_edge(VK_F5, &mut f5_prev) || pad.menu_toggle_pressed();
+        // Só F5: LB+RB e RB+D-Pad ja sao comandos do proprio jogo.
+        let toggle_menu = key_edge(VK_F5, &mut f5_prev);
         if toggle_menu {
             if overlay_hidden {
                 overlay_hidden = false;
@@ -749,7 +811,11 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             let rb_only = pad.just_pressed(XINPUT_GAMEPAD_RIGHT_SHOULDER)
                 && !pad.is_down(XINPUT_GAMEPAD_LEFT_SHOULDER);
             if key_edge(VK_LEFT, &mut lt_prev) || pad.nav_left(now_ui) || lb_only {
-                tab_idx = if tab_idx == 0 { TABS.len() - 1 } else { tab_idx - 1 };
+                tab_idx = if tab_idx == 0 {
+                    TABS.len() - 1
+                } else {
+                    tab_idx - 1
+                };
                 sel_idx = 0;
             }
             if key_edge(VK_RIGHT, &mut rt_prev) || pad.nav_right(now_ui) || rb_only {
@@ -757,7 +823,11 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                 sel_idx = 0;
             }
             if (key_edge(VK_UP, &mut up_prev) || pad.nav_up(now_ui)) && !items.is_empty() {
-                sel_idx = if sel_idx == 0 { items.len() - 1 } else { sel_idx - 1 };
+                sel_idx = if sel_idx == 0 {
+                    items.len() - 1
+                } else {
+                    sel_idx - 1
+                };
             }
             if (key_edge(VK_DOWN, &mut dn_prev) || pad.nav_down(now_ui)) && !items.is_empty() {
                 sel_idx = (sel_idx + 1) % items.len();
@@ -926,7 +996,16 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                             fill(mdc, 0, 0, ww, s(3), neon_cyan);
                             fill(mdc, 0, wh - s(3), ww, wh, neon_pink);
                             SelectObject(mdc, font_body);
-                            draw_text(mdc, sky_msg, s(12), s(11), ww - s(12), wh - s(6), neon_cyan, 1);
+                            draw_text(
+                                mdc,
+                                sky_msg,
+                                s(12),
+                                s(11),
+                                ww - s(12),
+                                wh - s(6),
+                                neon_cyan,
+                                1,
+                            );
                         }
                     }
                     DrawMode::Pickup { .. } => {
@@ -935,7 +1014,16 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                             fill(mdc, 0, 0, ww, s(3), neon_gold);
                             fill(mdc, 0, wh - s(3), ww, wh, neon_cyan);
                             SelectObject(mdc, font_body);
-                            draw_text(mdc, act_msg, s(12), s(10), ww - s(12), wh - s(6), neon_gold, 1);
+                            draw_text(
+                                mdc,
+                                act_msg,
+                                s(12),
+                                s(10),
+                                ww - s(12),
+                                wh - s(6),
+                                neon_gold,
+                                1,
+                            );
                         }
                     }
                     DrawMode::HudPill { .. } => {
@@ -954,9 +1042,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         );
                         let line2 = format!(
                             "{} ({})  |  NPCs: {}  |  [F5] Menu  |  [Home] Ocultar",
-                            snap.protag_name,
-                            status,
-                            snap.npc_count
+                            snap.protag_name, status, snap.npc_count
                         );
                         SelectObject(mdc, font_small);
                         draw_text(mdc, &line1, s(12), s(8), ww - s(10), s(28), neon_cyan, 0);
@@ -966,26 +1052,63 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         if let Some(banner) = &snap.heist_banner {
                             fill(mdc, 0, by, ww, by + s(30), rgb(42, 18, 36));
                             fill(mdc, 0, by, s(4), by + s(30), neon_pink);
-                            draw_text(mdc, banner, s(12), by + s(6), ww - s(8), by + s(28), neon_gold, 0);
+                            draw_text(
+                                mdc,
+                                banner,
+                                s(12),
+                                by + s(6),
+                                ww - s(8),
+                                by + s(28),
+                                neon_gold,
+                                0,
+                            );
                             by += s(32);
                         }
                         if let Some(prompt) = &snap.swap_prompt {
                             fill(mdc, 0, by, ww, by + s(28), rgb(14, 38, 48));
                             fill(mdc, 0, by, s(4), by + s(28), neon_cyan);
-                            draw_text(mdc, prompt, s(12), by + s(5), ww - s(8), by + s(26), neon_cyan, 0);
+                            draw_text(
+                                mdc,
+                                prompt,
+                                s(12),
+                                by + s(5),
+                                ww - s(8),
+                                by + s(26),
+                                neon_cyan,
+                                0,
+                            );
                             by += s(30);
                         }
                         if let Some(secs) = snap.downed_secs_left {
-                            let msg = format!("CAIDO! Aguardando parceiro reanimar [F11/Y] ({secs}s)");
+                            let msg =
+                                format!("CAIDO! Aguardando parceiro reanimar [F11/Y] ({secs}s)");
                             fill(mdc, 0, by, ww, by + s(28), rgb(70, 14, 24));
                             fill(mdc, 0, by, s(4), by + s(28), rgb(255, 60, 60));
-                            draw_text(mdc, &msg, s(12), by + s(5), ww - s(8), by + s(26), txt_white, 0);
+                            draw_text(
+                                mdc,
+                                &msg,
+                                s(12),
+                                by + s(5),
+                                ww - s(8),
+                                by + s(26),
+                                txt_white,
+                                0,
+                            );
                             by += s(30);
                         }
                         if let Some((toast_msg, _)) = toast_active {
                             fill(mdc, 0, by, ww, by + s(26), bg_panel);
                             fill(mdc, 0, by, s(4), by + s(26), neon_gold);
-                            draw_text(mdc, toast_msg, s(12), by + s(4), ww - s(8), by + s(24), txt_white, 0);
+                            draw_text(
+                                mdc,
+                                toast_msg,
+                                s(12),
+                                by + s(4),
+                                ww - s(8),
+                                by + s(24),
+                                txt_white,
+                                0,
+                            );
                         }
                     }
                     DrawMode::Menu { .. } => {
@@ -998,7 +1121,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         SelectObject(mdc, font_title);
                         draw_text(
                             mdc,
-                            "GTA VI CO-OP UNIVERSAL  v1.4.5",
+                            "GTA VI CO-OP UNIVERSAL  v1.4.6",
                             s(14),
                             s(12),
                             ww - s(14),
@@ -1013,11 +1136,43 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                             let tx0 = i as i32 * tab_w;
                             let ty0 = s(52);
                             if i == tab_idx {
-                                fill(mdc, tx0 + s(2), ty0, tx0 + tab_w - s(2), ty0 + s(28), rgb(36, 42, 68));
-                                fill(mdc, tx0 + s(2), ty0 + s(26), tx0 + tab_w - s(2), ty0 + s(28), neon_cyan);
-                                draw_text(mdc, name, tx0 + s(6), ty0 + s(6), tx0 + tab_w - s(4), ty0 + s(25), neon_cyan, 0);
+                                fill(
+                                    mdc,
+                                    tx0 + s(2),
+                                    ty0,
+                                    tx0 + tab_w - s(2),
+                                    ty0 + s(28),
+                                    rgb(36, 42, 68),
+                                );
+                                fill(
+                                    mdc,
+                                    tx0 + s(2),
+                                    ty0 + s(26),
+                                    tx0 + tab_w - s(2),
+                                    ty0 + s(28),
+                                    neon_cyan,
+                                );
+                                draw_text(
+                                    mdc,
+                                    name,
+                                    tx0 + s(6),
+                                    ty0 + s(6),
+                                    tx0 + tab_w - s(4),
+                                    ty0 + s(25),
+                                    neon_cyan,
+                                    0,
+                                );
                             } else {
-                                draw_text(mdc, name, tx0 + s(6), ty0 + s(6), tx0 + tab_w - s(4), ty0 + s(25), txt_muted, 0);
+                                draw_text(
+                                    mdc,
+                                    name,
+                                    tx0 + s(6),
+                                    ty0 + s(6),
+                                    tx0 + tab_w - s(4),
+                                    ty0 + s(25),
+                                    txt_muted,
+                                    0,
+                                );
                             }
                         }
 
@@ -1038,8 +1193,26 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                             } else {
                                 neon_gold
                             };
-                            draw_text(mdc, &it.label, s(20), ry + s(6), ww - s(125), ry + row_h - s(6), col_l, 0);
-                            draw_text(mdc, &it.value, ww - s(120), ry + s(6), ww - s(14), ry + row_h - s(6), col_v, 2);
+                            draw_text(
+                                mdc,
+                                &it.label,
+                                s(20),
+                                ry + s(6),
+                                ww - s(125),
+                                ry + row_h - s(6),
+                                col_l,
+                                0,
+                            );
+                            draw_text(
+                                mdc,
+                                &it.value,
+                                ww - s(120),
+                                ry + s(6),
+                                ww - s(14),
+                                ry + row_h - s(6),
+                                col_v,
+                                2,
+                            );
                         }
 
                         SelectObject(mdc, font_small);
@@ -1067,7 +1240,8 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
         }
 
         // Renderiza Nametags 3D compactos escalados em cima da cabeca dos amigos
-        let allow_tags = !overlay_hidden && snap.show_nametags && !menu_open && snap.sky_banner.is_none();
+        let allow_tags =
+            !overlay_hidden && snap.show_nametags && !menu_open && snap.sky_banner.is_none();
         for (i, &th) in tag_hwnds.iter().enumerate() {
             if th.is_null() {
                 continue;
@@ -1095,9 +1269,21 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         let bmp = CreateCompatibleBitmap(wdc, tw, th_px);
                         let old_bmp = SelectObject(mdc, bmp);
                         SetBkMode(mdc, TRANSPARENT_BK);
-                        let border = if tag.downed { rgb(255, 65, 65) } else { rgb(0, 229, 255) };
-                        let bg = if tag.downed { rgb(62, 14, 22) } else { rgb(14, 18, 30) };
-                        let txt = if tag.downed { rgb(255, 220, 80) } else { rgb(242, 248, 255) };
+                        let border = if tag.downed {
+                            rgb(255, 65, 65)
+                        } else {
+                            rgb(0, 229, 255)
+                        };
+                        let bg = if tag.downed {
+                            rgb(62, 14, 22)
+                        } else {
+                            rgb(14, 18, 30)
+                        };
+                        let txt = if tag.downed {
+                            rgb(255, 220, 80)
+                        } else {
+                            rgb(242, 248, 255)
+                        };
                         fill(mdc, 0, 0, tw, th_px, bg);
                         fill(mdc, 0, 0, tw, s(2), border);
                         fill(mdc, 0, th_px - s(2), tw, th_px, border);

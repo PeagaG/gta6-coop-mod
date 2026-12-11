@@ -156,6 +156,19 @@ pub struct Rvas {
     pub inv_add_item_direct_slot: usize,
     pub apply_metaped_item_direct: usize,
     pub remove_shop_item_by_cat: usize,
+    /// ECS de veiculos (tipo `0x40000`): largura da linha (u32), tabela de indices (u16*) e
+    /// descritor dos pools (`[P + 0x10*slot]` = base, `[P + 0x10*slot + 8]` = stride).
+    pub veh_ecs_row_width: usize,
+    pub veh_ecs_table: usize,
+    pub veh_ecs_pools: usize,
+    /// Comandos de radio (corpo das natives, ABI C): estacao do jogador `() -> i32` (0xFF = nenhuma),
+    /// sintonizar `(i32)`, faixa `(*mut u32, i32)`, posicao na faixa `(i32) -> f32` e
+    /// pulo relativo `(i32, f32) -> bool` (soma em `estacao+0x3a8`).
+    pub radio_get_station: usize,
+    pub radio_set_station: usize,
+    pub radio_track_id: usize,
+    pub radio_track_time: usize,
+    pub radio_skip_time: usize,
 }
 
 impl Default for Rvas {
@@ -317,6 +330,14 @@ impl Default for Rvas {
             inv_add_item_direct_slot: 0x02ec_47e0,
             apply_metaped_item_direct: 0x019e_4e60,
             remove_shop_item_by_cat: 0x03e9_9e20,
+            veh_ecs_row_width: 0x0abb_dfe4,
+            veh_ecs_table: 0x0abb_dff0,
+            veh_ecs_pools: 0x0abb_e000,
+            radio_get_station: 0x04c0_7ea0,
+            radio_set_station: 0x04c0_2cf0,
+            radio_track_id: 0x04c0_8f20,
+            radio_track_time: 0x04c0_8e80,
+            radio_skip_time: 0x04c0_29f0,
         }
     }
 }

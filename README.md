@@ -23,7 +23,7 @@ Siga estes passos exatamente nesta ordem e com segurança total:
    - Copie o `dxgi.dll` do mod para `bin\dxgi.dll`.
    - Copie `coopStuff\coop_core.dll` e `coopStuff\coop_config.ini` para `bin\coopStuff\`.
 5. Pergunte meu apelido (nome de jogador) e configure `player_name` em `bin\coopStuff\coop_config.ini`, mantendo `relay = 72.60.255.96:7777` e `room_code = VICE6` (ou o código de sala que eu informar).
-6. Ao finalizar, confirme todos os arquivos instalados, o caminho do backup do meu save e me diga como abrir o jogo e apertar `F5` (ou `LB + RB` no controle) -> `Salas` -> `Atualizar Lista de Salas Online` -> `Entrar` para jogar com a animação de transição pelo céu sem fechar o jogo.
+6. Ao finalizar, confirme todos os arquivos instalados, o caminho do backup do meu save e me diga como abrir o jogo e apertar `F5` -> `Salas` -> `Atualizar Lista de Salas Online` -> `Entrar` para jogar com a animação de transição pelo céu sem fechar o jogo.
 ```
 
 ---
@@ -44,8 +44,8 @@ Siga estes passos exatamente nesta ordem e com segurança total:
   - Reaproveita automaticamente a Lucia/Jason da história se já estiver na cena (evitando duas Lucias duplicadas).
   - Detecta `IS_CUTSCENE_ACTIVE` e telas de loading/fade para pausar teleporte/clima/nametags e nunca quebrar cutscenes.
   - Sincronia exata de relógio (`h:m:s`) e mistura de clima (`GET_CURR_WEATHER_STATE` + `SET_CURR_WEATHER_STATE`) direto pela script thread.
-- **Suporte Nativo a Controle Xbox / PlayStation (XInput) + Teclado:**
-  - Abra e navegue todo o Menu Co-op pelo controle (`LB + RB` abre/fecha, `D-Pad` navega, `A / X` confirma, `B / O` fecha), além de `Y` (Carona / Reanimar), `X` (Pegar Bolsa no Chão) e `LB + D-Pad Esq/Dir` (Xingar / Cumprimentar).
+- **Suporte Nativo a Controle Xbox (XInput) / PlayStation 5 e 4 (DualSense / DualShock 4 via HID do LarpCity) + Teclado:**
+  - Abra o Menu Co-op com `F5` e navegue pelo controle (`D-Pad` navega, `A / Cruz` confirma, `B / Bola` fecha), além de `Y` (Carona / Reanimar), `X` (Pegar Bolsa no Chão) e `LB + D-Pad Esq/Dir` (Xingar / Cumprimentar).
 - **Bolsas de Dinheiro, Espólios, Joias & Coleta Real Compartilhada (`object_pool` + inventário):**
   - Qualquer bolsa, arma, joia ou espólio dropado no chão perto de você é replicado no chão do amigo e desaparece dos dois mundos ao ser coletado com **`E` / `X`** (creditando dinheiro e itens reais com notificação oficial do GTA VI).
   - **Bolsa de Assalto nas Costas (`Duffel Bag` 3D)** sincronizada ao vivo + opções no menu `Dupla` para dropar Bolsa de Dinheiro (`$5.000`) ou Joias/Ouro (`$2.500`).
@@ -60,7 +60,7 @@ Siga estes passos exatamente nesta ordem e com segurança total:
 
 | Teclado | Controle (Xbox / PS) | Ação |
 | :--- | :--- | :--- |
-| **`F5`** | **`LB + RB`** ou **`RB + D-Pad ↓`** | Abrir / Fechar Menu Co-op (`D-Pad`/`Analógico Esq` movem, `LB`/`RB` trocam abas, `A` confirma, `B` fecha) |
+| **`F5`** | — (só teclado: `LB + RB` é comando do próprio jogo) | Abrir / Fechar Menu Co-op (`D-Pad`/`Analógico Esq` movem, `LB`/`RB` ou `L1`/`R1` trocam abas, `A`/`Cruz` confirma, `B`/`Bola` fecha) |
 | **`Home`** | **`LB + View/Back`** | **Ocultar / Exibir todo o Overlay** (pílula HUD, menu e nametags 3D) |
 | **`F`** | **`Y`** / **`Triângulo`** | **Carona Natural:** entrar/sair do banco do passageiro do carro do amigo (`<= 5 m`) |
 | **`E`** | **`X`** / **`Quadrado`** | Pegar Bolsa de Dinheiro / Espólio / Joias dropadas no chão |
@@ -68,6 +68,7 @@ Siga estes passos exatamente nesta ordem e com segurança total:
 | **`Ctrl + F11`** | Menu `Dupla` | Pedir troca coordenada `Jason ↔ Lucia` |
 | **`PageUp`** | **`LB + D-Pad Esq`** | Xingar / Insultar com voz real (NPC próximo responde xingando de volta!) |
 | **`PageDown`** | **`LB + D-Pad Dir`** | Cumprimentar com voz real (NPC próximo responde!) |
+| **`Ctrl + F8`** | — | Diagnóstico: salva `coopStuff\veh_dump_N.txt` com os dados do carro atual (para mapear cor/plotagem) |
 | **`F12`** | Menu `Dupla` | Entrar de carona no carro do parceiro ou ir até ele (teleporte) |
 | **`End`** | Menu `Salas` | Pausar / Reativar Co-op (voltar ao modo solo) |
 | **`Insert`** | — | Hot-Reload ao vivo de `coop_core.dll` |
