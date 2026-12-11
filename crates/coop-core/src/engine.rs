@@ -2041,6 +2041,7 @@ impl GameEngine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear_local_mission_if_needed(&self) {
         // SAFETY: impede disparo duplicado de missao da historia no Cliente.
         unsafe {

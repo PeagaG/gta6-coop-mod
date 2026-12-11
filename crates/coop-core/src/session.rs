@@ -41,7 +41,7 @@ const VK_F12: i32 = 0x7B;
 const ITEM_BAG_OF_CASH: u32 = 0x0c46_4432;
 const ITEM_JEWELRY: u32 = 0x961e_de90;
 const OBJECT_SCAN_INTERVAL: Duration = Duration::from_millis(200);
-const MAX_REPLICATED_VEHICLES: usize = 6;
+const WORLD_SETTLE_DELAY: Duration = Duration::from_secs(4);
 
 const PLAYER_SEND_INTERVAL: Duration = Duration::from_millis(50); // 20 Hz
 const ENTITY_SEND_INTERVAL: Duration = Duration::from_millis(166); // 6 Hz
@@ -49,7 +49,6 @@ const HUD_PUSH_INTERVAL: Duration = Duration::from_millis(100); // 10 Hz
 const HOST_SILENCE_TIMEOUT: Duration = Duration::from_secs(4);
 const SPAWN_COOLDOWN: Duration = Duration::from_millis(150);
 const REVIVE_BLEEDOUT: Duration = Duration::from_secs(180);
-const TRAP_HEALTH: f32 = 10_000.0;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -106,11 +105,10 @@ struct RemoteDrop {
 
 struct ReplicatedNpc {
     ped_ptr: usize,
-    veh_ptr: usize,
     glide: Glide,
     last_snap: EntitySnap,
     equipped_weapon: u32,
-    trap_armed: bool,
+    last_hp: f32,
     loco: Option<LocoState>,
 }
 
@@ -131,6 +129,7 @@ pub struct CoopSession {
     last_hud_push: Instant,
     last_spawn_at: Instant,
     last_shot_sent: Instant,
+    world_ready_since: Option<Instant>,
     last_host_heard: Option<Instant>,
     applied_join_setup: bool,
     peers: HashMap<u8, RemotePeer>,
@@ -220,6 +219,7 @@ impl CoopSession {
             last_hud_push: now - HUD_PUSH_INTERVAL,
             last_spawn_at: now - SPAWN_COOLDOWN,
             last_shot_sent: now - Duration::from_secs(1),
+            world_ready_since: None,
             last_host_heard: None,
             applied_join_setup: false,
             peers: HashMap::new(),
@@ -230,7 +230,7 @@ impl CoopSession {
             sky: None,
             public_rooms: Vec::new(),
             rooms_rx,
-            toast: Some(("GTA VI Co-op v1.4.1 carregado! [F5] Salas | [Home] Ocultar HUD".into(), now)),
+            toast: Some(("GTA VI Co-op v1.4.2 carregado! [F5 / LB+RB] Salas | [Home] Ocultar".into(), now)),
             gamepad: GamepadTracker::default(),
             f11_prev: false,
             f12_prev: false,
@@ -376,25 +376,39 @@ impl CoopSession {
             self.prev_local_sample = Some((local.pos, now));
         }
 
+        // Aguarda o mundo estabilizar por 4 s (fora de loading/fade/cutscene) antes de
+        // rodar spawn de puppets/NPCs, teleporte ou aplicacao de clima/estrelas — evita crash no boot!
+        let sc_now = script_bridge::local_status();
+        if sc_now.valid && !sc_now.screen_busy && !sc_now.in_cutscene {
+            self.world_ready_since.get_or_insert(now);
+        } else {
+            self.world_ready_since = None;
+        }
+        let world_settled = self
+            .world_ready_since
+            .is_some_and(|t| now.duration_since(t) >= WORLD_SETTLE_DELAY);
+
         // 1. Anti-Slow-Motion (roda de armas LB, radio, Foco -> tempo real 1.0x)
-        if self.cfg.anti_slowmo && !self.cfg.shared_slowmo {
-            self.engine.enforce_realtime_clock();
-        } else if self.cfg.shared_slowmo && self.shared_slowmo_target < 0.98 {
-            self.engine.apply_shared_timescale(self.shared_slowmo_target);
+        if world_settled {
+            if self.cfg.anti_slowmo && !self.cfg.shared_slowmo {
+                self.engine.enforce_realtime_clock();
+            } else if self.cfg.shared_slowmo && self.shared_slowmo_target < 0.98 {
+                self.engine.apply_shared_timescale(self.shared_slowmo_target);
+            }
         }
 
         // 2. Drenar mensagens da rede UDP
-        self.drain_network(now, &local);
+        self.drain_network(now, &local, world_settled);
 
-        // 3. Cliente no Save do Host: 2o protagonista + supressao local
+        // 3. Cliente no Save do Host: teleporte seguro apos mundo estavel + supressao local
         if !self.is_host() {
-            self.handle_client_join_setup(&local);
-            if local.in_mission {
-                self.engine.clear_local_mission_if_needed();
+            if world_settled {
+                self.handle_client_join_setup(&local);
             }
-            let host_alive = self
-                .last_host_heard
-                .is_some_and(|t| now.duration_since(t) < HOST_SILENCE_TIMEOUT);
+            let host_alive = world_settled
+                && self
+                    .last_host_heard
+                    .is_some_and(|t| now.duration_since(t) < HOST_SILENCE_TIMEOUT);
             self.engine
                 .set_local_population_suppressed(self.cfg.suppress_client_population && host_alive);
             if !host_alive && !self.npc_slots.is_empty() {
@@ -403,7 +417,8 @@ impl CoopSession {
         } else {
             self.engine.set_local_population_suppressed(false);
             // Atualiza maquina de Assaltos Co-op no Host
-            if let Some(ev) = self.heist.tick_host(&self.engine, &local)
+            if world_settled
+                && let Some(ev) = self.heist.tick_host(&self.engine, &local)
                 && let Some(net) = &self.net
             {
                 let _ = net.tx.send(NetOut::Event(ev));
@@ -411,9 +426,8 @@ impl CoopSession {
         }
 
         // 4. Sistema de Revive + Protecao de cutscenes
-        let sc_now = script_bridge::local_status();
         self.gamepad.poll();
-        if !sc_now.screen_busy && !sc_now.in_cutscene {
+        if world_settled {
             self.step_revive(now, &local);
             // 5. Atalhos rapidos (Teclado + Controle Xbox/PS), Carona Natural Y/F, Tiros, Fala e Bolsas
             self.step_natural_ride(&local);
@@ -479,9 +493,11 @@ impl CoopSession {
             }
         }
 
-        // 9. Atualizar puppets dos amigos (com carona sem carro duplicado!) e NPCs/Viaturas replicados
-        self.step_remote_peers(now, &local);
-        self.step_replicated_npcs(now, local.ped_ptr, local.veh_ptr);
+        // 9. Atualizar puppets dos amigos e NPCs replicados SOMENTE apos mundo estavel (evita crash no loading!)
+        if world_settled {
+            self.step_remote_peers(now, &local);
+            self.step_replicated_npcs(now, &local, &sc_now);
+        }
     }
 
     fn toggle_coop(&mut self) {
@@ -959,7 +975,7 @@ impl CoopSession {
         }
     }
 
-    fn drain_network(&mut self, now: Instant, local: &LocalSnapshot) {
+    fn drain_network(&mut self, now: Instant, local: &LocalSnapshot, world_settled: bool) {
         let mut incoming = Vec::new();
         if let Some(net) = &self.net {
             for _ in 0..64 {
@@ -991,10 +1007,10 @@ impl CoopSession {
                     let from_host = (ps.flags & pflags::IS_HOST) != 0 || ps.slot == 0;
                     if from_host {
                         self.last_host_heard = Some(now);
-                        if !self.is_host() {
+                        if !self.is_host() && world_settled {
                             self.apply_host_world_state(&ps, local);
                         }
-                    } else if self.is_host() && ps.wanted > local.wanted {
+                    } else if self.is_host() && world_settled && ps.seq > 60 && ps.wanted > local.wanted {
                         self.engine.set_wanted_level(local.ped_ptr, ps.wanted);
                     }
 
@@ -1024,12 +1040,16 @@ impl CoopSession {
                         });
                 }
                 NetIn::Entities { items, .. } => {
-                    if !self.is_host() && self.cfg.sync_npcs {
+                    if !self.is_host() && self.cfg.sync_npcs && world_settled {
                         self.last_host_heard = Some(now);
                         self.apply_host_entities(now, &items);
                     }
                 }
-                NetIn::Event(ev) => self.handle_event(now, local, ev),
+                NetIn::Event(ev) => {
+                    if world_settled {
+                        self.handle_event(now, local, ev);
+                    }
+                }
             }
         }
     }
@@ -1065,17 +1085,8 @@ impl CoopSession {
         let Some(host_state) = self.peers.get(&0).map(|p| p.last_state) else {
             return;
         };
-        let host_protag = Protag::from_u8(host_state.protag);
-        let desired = self.cfg.target_protag.unwrap_or_else(|| host_protag.partner());
-
-        if local.protag != desired {
-            if self.engine.try_switch_protag(desired) {
-                self.set_toast(format!("Entrou no mundo do Host como {desired:?}!"));
-            } else {
-                return;
-            }
-        }
-
+        // Nao forca `try_switch_protag()` automaticamente no boot (evita crash no RAGE 9);
+        // o jogador pode trocar Jason <-> Lucia a qualquer momento pelo menu [F5] -> Dupla.
         let host_pos = host_state.pos;
         if dist_sq(local.pos, host_pos) > 15.0 * 15.0 {
             let spawn_pos = [host_pos[0] + 2.5, host_pos[1], host_pos[2] + 0.3];
@@ -1083,6 +1094,7 @@ impl CoopSession {
             self.engine
                 .move_ped(ped, spawn_pos, [0.0; 3], host_state.heading, true);
         }
+        self.set_toast("Conectado ao mundo do Host! [F5 -> Dupla] para trocar Jason/Lucia.");
         self.applied_join_setup = true;
     }
 
@@ -1944,11 +1956,10 @@ impl CoopSession {
                             idx,
                             ReplicatedNpc {
                                 ped_ptr: 0,
-                                veh_ptr: 0,
                                 glide: Glide::new(slot.snap.pos, slot.snap.heading, now),
                                 last_snap: slot.snap,
                                 equipped_weapon: 0,
-                                trap_armed: false,
+                                last_hp: -1.0,
                                 loco: None,
                             },
                         );
@@ -1963,13 +1974,10 @@ impl CoopSession {
                     }
                 }
                 SlotChange::Died(idx) => {
-                    if let Some(rep) = self.npc_slots.remove(&idx) {
-                        if rep.ped_ptr != 0 {
-                            self.engine.destroy_ped(rep.ped_ptr);
-                        }
-                        if rep.veh_ptr != 0 {
-                            self.engine.destroy_vehicle(rep.veh_ptr);
-                        }
+                    if let Some(rep) = self.npc_slots.remove(&idx)
+                        && rep.ped_ptr != 0
+                    {
+                        self.engine.destroy_ped(rep.ped_ptr);
                     }
                 }
             }
@@ -2312,53 +2320,24 @@ impl CoopSession {
         }
     }
 
-    fn step_replicated_npcs(&mut self, now: Instant, local_ped: usize, local_veh: usize) {
+    fn step_replicated_npcs(
+        &mut self,
+        now: Instant,
+        local: &LocalSnapshot,
+        sc: &script_bridge::LocalScriptStatus,
+    ) {
         let my_slot = self.my_slot();
+        let local_ped = local.ped_ptr;
         let mut hit_events: Vec<CoopEvent> = Vec::new();
-        let mut live_veh_count = self
-            .npc_slots
-            .values()
-            .filter(|r| r.veh_ptr != 0 && self.engine.is_vehicle_live(r.veh_ptr))
-            .count();
 
         for rep in self.npc_slots.values_mut() {
-            // 1. Viaturas da Policia e Veiculos do Host (ate 6 simultaneos, priorizando sirene/policia!)
-            if rep.last_snap.kind == ekind::COP_VEHICLE || rep.last_snap.kind == ekind::VEHICLE {
-                if rep.veh_ptr != 0 && !self.engine.is_vehicle_live(rep.veh_ptr) {
-                    rep.veh_ptr = 0;
-                }
-                if rep.veh_ptr == 0
-                    && live_veh_count < MAX_REPLICATED_VEHICLES
-                    && now.duration_since(self.last_spawn_at) >= SPAWN_COOLDOWN
-                    && let Some(veh) = self.engine.find_or_spawn_peer_vehicle(
-                        rep.last_snap.model,
-                        rep.last_snap.pos,
-                        local_veh,
-                    )
-                {
-                    rep.veh_ptr = veh;
-                    live_veh_count += 1;
-                    self.last_spawn_at = now;
-                }
-                if rep.veh_ptr != 0 {
-                    let (pos, h) = rep.glide.sample(now);
-                    let vel = rep.glide.velocity();
-                    self.engine.move_vehicle(rep.veh_ptr, pos, vel, h);
-                    self.engine.set_vehicle_siren(
-                        rep.veh_ptr,
-                        (rep.last_snap.flags & eflags::SIREN) != 0,
-                    );
-                }
-                continue;
-            }
-
-            // 2. NPCs e Policiais a pe
+            // Replica apenas NPCs/Policiais a pe (nao usa spawn_cheat_vehicle em rajada no Cliente!)
             if rep.last_snap.kind != ekind::PED && rep.last_snap.kind != ekind::COP_PED {
                 continue;
             }
             if rep.ped_ptr != 0 && !self.engine.is_ped_live(rep.ped_ptr) {
                 rep.ped_ptr = 0;
-                rep.trap_armed = false;
+                rep.last_hp = -1.0;
                 rep.loco = None;
             }
             if rep.ped_ptr == 0
@@ -2368,9 +2347,10 @@ impl CoopSession {
                     self.engine
                         .spawn_ped_direct(mid, rep.last_snap.pos, rep.last_snap.heading, false)
             {
+                let (base_hp, _) = self.engine.ped_health(ped);
                 rep.ped_ptr = ped;
                 rep.equipped_weapon = 0;
-                rep.trap_armed = false;
+                rep.last_hp = base_hp;
                 self.last_spawn_at = now;
             }
 
@@ -2381,7 +2361,7 @@ impl CoopSession {
             let host_dead = (rep.last_snap.flags & eflags::DEAD) != 0 || rep.last_snap.hp <= 0;
             if host_dead {
                 self.engine.set_ped_health(rep.ped_ptr, 0.0);
-                rep.trap_armed = false;
+                rep.last_hp = 0.0;
                 continue;
             }
 
@@ -2391,15 +2371,17 @@ impl CoopSession {
                 rep.equipped_weapon = rep.last_snap.weapon;
             }
 
-            if !rep.trap_armed {
-                self.engine.set_damage_proof(rep.ped_ptr, false);
-                self.engine.set_ped_health(rep.ped_ptr, TRAP_HEALTH);
-                rep.trap_armed = true;
-            } else {
-                let (cur_hp, _) = self.engine.ped_health(rep.ped_ptr);
-                if cur_hp < TRAP_HEALTH - 1.0 {
-                    let dmg = (TRAP_HEALTH - cur_hp).clamp(1.0, 5000.0) as i32;
-                    let lethal = dmg >= rep.last_snap.hp as i32;
+            // Deteccao real de dano baseada no HP nativo do ped (ZERO falso positivo de TRAP_HEALTH!)
+            let (cur_hp, _) = self.engine.ped_health(rep.ped_ptr);
+            if rep.last_hp < 0.0 {
+                rep.last_hp = cur_hp;
+            } else if cur_hp < rep.last_hp - 1.5 {
+                let player_engaged = sc.shooting
+                    || sc.aiming
+                    || dist_sq(local.pos, rep.last_snap.pos) <= 4.0 * 4.0;
+                if player_engaged {
+                    let dmg = (rep.last_hp - cur_hp).clamp(1.0, 500.0) as i32;
+                    let lethal = cur_hp <= 0.5 || dmg >= rep.last_snap.hp as i32;
                     hit_events.push(CoopEvent::EntityHit {
                         sender_slot: my_slot,
                         model: rep.last_snap.model,
@@ -2407,8 +2389,10 @@ impl CoopSession {
                         damage: dmg,
                         lethal,
                     });
-                    self.engine.set_ped_health(rep.ped_ptr, TRAP_HEALTH);
                 }
+                rep.last_hp = cur_hp;
+            } else if cur_hp > rep.last_hp {
+                rep.last_hp = cur_hp;
             }
 
             let (pos, h) = rep.glide.sample(now);
@@ -2437,9 +2421,6 @@ impl CoopSession {
             if rep.ped_ptr != 0 {
                 self.engine.destroy_ped(rep.ped_ptr);
             }
-            if rep.veh_ptr != 0 {
-                self.engine.destroy_vehicle(rep.veh_ptr);
-            }
         }
     }
 
@@ -2455,6 +2436,6 @@ impl CoopSession {
         if let Some(ui) = self.ui.take() {
             ui.stop();
         }
-        log_core(&self.cfg.stuff_dir, "coop_core v1.4.1 encerrado com seguranca.");
+        log_core(&self.cfg.stuff_dir, "coop_core v1.4.2 encerrado com seguranca.");
     }
 }

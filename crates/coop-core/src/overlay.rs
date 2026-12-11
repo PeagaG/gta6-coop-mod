@@ -8,9 +8,8 @@
 //! - Navegacao limpa: F5 abre/fecha | Setas Cima/Baixo/Esq/Dir | Enter confirma | Backspace fecha.
 
 use crate::input::{
-    GamepadTracker, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_DPAD_DOWN,
-    XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
-    XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+    GamepadTracker, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_LEFT_SHOULDER,
+    XINPUT_GAMEPAD_RIGHT_SHOULDER,
 };
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -717,18 +716,20 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             sel_idx = items.len() - 1;
         }
 
-        // Entradas de teclado + Controle Xbox/PS:
-        // [Home] oculta/mostra todo o overlay | [F5] / [LB+RB] abre/fecha o Menu Co-op
+        // Entradas de teclado + Controle Xbox/PS (estilo LarpCity / console):
+        // [Home] / [LB+Back] oculta/mostra todo o overlay
+        // [F5] / [LB+RB] / [RB+D-Pad Baixo] abre/fecha o Menu Co-op
+        // Dentro do Menu: D-Pad ou Analogico Esq (com auto-repeat), LB/RB trocam abas, A confirma, B fecha
+        let now_ui = Instant::now();
         pad.poll();
-        if key_edge(VK_HOME, &mut home_prev) {
+        if key_edge(VK_HOME, &mut home_prev) || pad.overlay_hide_pressed() {
             overlay_hidden = !overlay_hidden;
             if overlay_hidden {
                 menu_open = false;
             }
         }
-        let pad_toggle = pad.is_down(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)
-            && pad.just_pressed(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER);
-        if key_edge(VK_F5, &mut f5_prev) || pad_toggle {
+        let toggle_menu = key_edge(VK_F5, &mut f5_prev) || pad.menu_toggle_pressed();
+        if toggle_menu {
             if overlay_hidden {
                 overlay_hidden = false;
                 menu_open = true;
@@ -736,26 +737,26 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                 menu_open = !menu_open;
             }
         }
-        if menu_open {
+        if menu_open && !toggle_menu {
             if key_edge(VK_BACK, &mut bk_prev) || pad.just_pressed(XINPUT_GAMEPAD_B) {
                 menu_open = false;
             }
-            if key_edge(VK_LEFT, &mut lt_prev) || pad.just_pressed(XINPUT_GAMEPAD_DPAD_LEFT) {
+            let lb_only = pad.just_pressed(XINPUT_GAMEPAD_LEFT_SHOULDER)
+                && !pad.is_down(XINPUT_GAMEPAD_RIGHT_SHOULDER);
+            let rb_only = pad.just_pressed(XINPUT_GAMEPAD_RIGHT_SHOULDER)
+                && !pad.is_down(XINPUT_GAMEPAD_LEFT_SHOULDER);
+            if key_edge(VK_LEFT, &mut lt_prev) || pad.nav_left(now_ui) || lb_only {
                 tab_idx = if tab_idx == 0 { TABS.len() - 1 } else { tab_idx - 1 };
                 sel_idx = 0;
             }
-            if key_edge(VK_RIGHT, &mut rt_prev) || pad.just_pressed(XINPUT_GAMEPAD_DPAD_RIGHT) {
+            if key_edge(VK_RIGHT, &mut rt_prev) || pad.nav_right(now_ui) || rb_only {
                 tab_idx = (tab_idx + 1) % TABS.len();
                 sel_idx = 0;
             }
-            if (key_edge(VK_UP, &mut up_prev) || pad.just_pressed(XINPUT_GAMEPAD_DPAD_UP))
-                && !items.is_empty()
-            {
+            if (key_edge(VK_UP, &mut up_prev) || pad.nav_up(now_ui)) && !items.is_empty() {
                 sel_idx = if sel_idx == 0 { items.len() - 1 } else { sel_idx - 1 };
             }
-            if (key_edge(VK_DOWN, &mut dn_prev) || pad.just_pressed(XINPUT_GAMEPAD_DPAD_DOWN))
-                && !items.is_empty()
-            {
+            if (key_edge(VK_DOWN, &mut dn_prev) || pad.nav_down(now_ui)) && !items.is_empty() {
                 sel_idx = (sel_idx + 1) % items.len();
             }
             if (key_edge(VK_RETURN, &mut ent_prev) || pad.just_pressed(XINPUT_GAMEPAD_A))
@@ -993,7 +994,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         SelectObject(mdc, font_title);
                         draw_text(
                             mdc,
-                            "GTA VI CO-OP UNIVERSAL  v1.4.1",
+                            "GTA VI CO-OP UNIVERSAL  v1.4.2",
                             s(14),
                             s(12),
                             ww - s(14),
@@ -1041,7 +1042,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         fill(mdc, 0, wh - s(32), ww, wh - s(2), bg_panel);
                         draw_text(
                             mdc,
-                            "Setas/D-Pad: Navegar | Enter/A: OK | F5: Fechar | Home: Ocultar HUD",
+                            "D-Pad/Stick: Mover | LB/RB: Abas | A/Enter: OK | B/F5: Fechar | Home: Ocultar",
                             s(14),
                             wh - s(24),
                             ww - s(10),
