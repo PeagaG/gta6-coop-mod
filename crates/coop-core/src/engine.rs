@@ -791,6 +791,7 @@ impl GameEngine {
         if !self.is_ped_live(ped) || !self.is_vehicle_live(veh) {
             return;
         }
+        self.unlock_vehicle_for_coop(veh);
         // SAFETY: ABI verificada `get_ped_seat_warp_comp(ped)` + `warp_ped_into_vehicle(comp, veh, seat, 0x10, -1.0)`.
         unsafe {
             let get_comp: extern "system" fn(u64) -> u64 =
@@ -804,17 +805,307 @@ impl GameEngine {
         }
     }
 
-    #[allow(dead_code)]
+    /// Verifica em qual `CVehicle*` o `ped` esta sentado atualmente (via componente `0x47`).
+    pub fn read_ped_vehicle_ptr(&self, ped: usize) -> Option<usize> {
+        if !self.is_ped_live(ped) || self.rvas.get_ped_seat_warp_comp == 0 {
+            return None;
+        }
+        // SAFETY: ABI verificada `get_ped_seat_warp_comp(ped)` -> `flags@+0x10 & 0x20`, `veh@+0x898`.
+        unsafe {
+            let get_comp: extern "system" fn(u64) -> u64 =
+                std::mem::transmute(self.base + self.rvas.get_ped_seat_warp_comp);
+            let comp = get_comp(ped as u64) as usize;
+            if !is_valid_ptr(comp) {
+                return None;
+            }
+            let flags = rd::<u8>(comp + 0x10);
+            if (flags & 0x20) == 0 {
+                return None;
+            }
+            let veh = rd::<usize>(comp + 0x898);
+            self.is_vehicle_live(veh).then_some(veh)
+        }
+    }
+
+    /// Resolve o indice real do assento do motorista (carros, motos, barcos, helicopteros).
+    pub fn resolve_driver_seat_idx(&self, veh: usize) -> i32 {
+        if !self.is_vehicle_live(veh) || self.rvas.get_veh_seat_mgr == 0 {
+            return 0;
+        }
+        // SAFETY: ABI verificada `get_veh_seat_mgr(ent_id) + 0x40 = driver_seat: i8`.
+        unsafe {
+            let ent_id = rd::<u32>(veh + self.rvas.ped_entity_id);
+            if ent_id == 0 {
+                return 0;
+            }
+            let get_sm: extern "system" fn(u32) -> u64 =
+                std::mem::transmute(self.base + self.rvas.get_veh_seat_mgr);
+            let sm = get_sm(ent_id) as usize;
+            if is_valid_ptr(sm) {
+                let ds = rd::<i8>(sm + 0x40);
+                if (0..=16).contains(&ds) {
+                    return i32::from(ds);
+                }
+            }
+        }
+        0
+    }
+
+    /// Encontra o primeiro assento de PASSAGEIRO livre no veiculo (pulando motorista e ocupados).
+    pub fn find_free_passenger_seat(&self, veh: usize) -> Option<i32> {
+        if !self.is_vehicle_live(veh)
+            || self.rvas.get_veh_seat_comp == 0
+            || self.rvas.get_num_seats == 0
+            || self.rvas.get_ped_in_seat == 0
+        {
+            return None;
+        }
+        // SAFETY: ABIs verificadas na build 1.0.2.1 (`get_veh_seat_comp`, `get_num_seats`, `get_ped_in_seat`).
+        unsafe {
+            let veh_handle = rd::<u32>(veh + self.rvas.ped_entity_id);
+            if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+                return None;
+            }
+            let get_sc: extern "C" fn(u32) -> *mut u8 =
+                std::mem::transmute(self.base + self.rvas.get_veh_seat_comp);
+            let sc = get_sc(veh_handle);
+            if !is_valid_ptr(sc as usize) {
+                return None;
+            }
+            let owner_tagged = (sc.add(0x08) as *const *mut c_void).read_unaligned();
+            if owner_tagged.is_null() {
+                return None;
+            }
+            let get_num: extern "C" fn(*mut c_void) -> u8 =
+                std::mem::transmute(self.base + self.rvas.get_num_seats);
+            let get_ped: extern "C" fn(*mut u8, u32) -> *mut c_void =
+                std::mem::transmute(self.base + self.rvas.get_ped_in_seat);
+            let num_seats = usize::from(get_num(owner_tagged)).min(16);
+            let seat_mgr = sc.add(0x40);
+            let driver_seat = i32::from(seat_mgr.cast::<i8>().read_unaligned());
+            for seat in 0..num_seats {
+                if seat as i32 == driver_seat {
+                    continue;
+                }
+                if get_ped(seat_mgr, seat as u32).is_null() {
+                    return Some(seat as i32);
+                }
+            }
+            None
+        }
+    }
+
+    /// Destrava as portas do veiculo e mantem o motor pronto para carona em Co-op.
+    pub fn unlock_vehicle_for_coop(&self, veh: usize) {
+        if !self.is_vehicle_live(veh) {
+            return;
+        }
+        let Some(vh) = self.get_script_handle(veh) else {
+            return;
+        };
+        // SAFETY: `veh_set_lock_flag` inverte bool (`1` = destravado); `veh_set_engine_bit_220(vh, 1)`.
+        unsafe {
+            if self.rvas.veh_set_lock_flag != 0 {
+                let unlock: extern "system" fn(*const ScriptHandle, u32) =
+                    std::mem::transmute(self.base + self.rvas.veh_set_lock_flag);
+                unlock(&vh, 1);
+            }
+            if self.rvas.veh_set_engine_bit_220 != 0 {
+                let eng_on: extern "system" fn(*const ScriptHandle, u8) =
+                    std::mem::transmute(self.base + self.rvas.veh_set_engine_bit_220);
+                eng_on(&vh, 1);
+            }
+        }
+    }
+
+    /// Coloca um ped no assento de MOTORISTA usando `set_ped_into_vehicle_direct (0x04c0_3280)`.
+    pub fn seat_ped_as_driver(&self, ped: usize, veh: usize) -> bool {
+        if !self.is_ped_live(ped) || !self.is_vehicle_live(veh) {
+            return false;
+        }
+        self.unlock_vehicle_for_coop(veh);
+        let driver_seat = self.resolve_driver_seat_idx(veh);
+        if self.rvas.set_ped_into_vehicle_direct != 0 {
+            // SAFETY: ABI verificada `set_ped_into_vehicle_direct(ped, veh, find_any_pass=0, seat)`.
+            unsafe {
+                let set_in: extern "system" fn(u64, u64, u8, i32) =
+                    std::mem::transmute(self.base + self.rvas.set_ped_into_vehicle_direct);
+                set_in(ped as u64, veh as u64, 0, driver_seat);
+            }
+            if self.read_ped_vehicle_ptr(ped) == Some(veh) {
+                return true;
+            }
+        }
+        self.warp_ped_into_vehicle(ped, veh, driver_seat);
+        self.read_ped_vehicle_ptr(ped) == Some(veh)
+    }
+
+    /// Coloca um ped no primeiro assento de PASSAGEIRO livre (nunca puxa o motorista para fora!).
+    /// Retorna `Some(seat_idx)` se sentou com sucesso.
+    pub fn seat_ped_in_passenger_seat(&self, ped: usize, veh: usize) -> Option<i32> {
+        if !self.is_ped_live(ped) || !self.is_vehicle_live(veh) {
+            return None;
+        }
+        self.unlock_vehicle_for_coop(veh);
+        let free_seat = self.find_free_passenger_seat(veh);
+        if self.rvas.set_ped_into_vehicle_direct != 0 {
+            // SAFETY: `find_any_pass=1` pula o banco do motorista e escolhe o 1o carona livre!
+            unsafe {
+                let set_in: extern "system" fn(u64, u64, u8, i32) =
+                    std::mem::transmute(self.base + self.rvas.set_ped_into_vehicle_direct);
+                set_in(ped as u64, veh as u64, 1, 0);
+            }
+            if self.read_ped_vehicle_ptr(ped) == Some(veh) {
+                return Some(free_seat.unwrap_or(1));
+            }
+        }
+        if let Some(seat) = free_seat {
+            self.warp_ped_into_vehicle(ped, veh, seat);
+            if self.read_ped_vehicle_ptr(ped) == Some(veh) {
+                return Some(seat);
+            }
+        }
+        None
+    }
+
+    /// Retira o ped do veiculo usando a ABI correta `(comp47, 0x0000_0004_0000_0038)`.
     pub fn detach_ped_from_vehicle(&self, ped: usize) {
         if !self.is_ped_live(ped) {
             return;
         }
-        // SAFETY: ped_detach_from_vehicle(ped) na main thread.
+        // SAFETY: ABI verificada `get_ped_seat_warp_comp(ped)` + `ped_detach_from_vehicle(comp, flags)`.
         unsafe {
-            let f: extern "system" fn(u64) =
-                std::mem::transmute(self.base + self.rvas.ped_detach_from_vehicle);
-            f(ped as u64);
+            if self.rvas.get_ped_seat_warp_comp != 0 && self.rvas.ped_detach_from_vehicle != 0 {
+                let get_comp: extern "system" fn(u64) -> u64 =
+                    std::mem::transmute(self.base + self.rvas.get_ped_seat_warp_comp);
+                let comp = get_comp(ped as u64) as usize;
+                if is_valid_ptr(comp) {
+                    let flags10 = rd::<u32>(comp + 0x10);
+                    if (flags10 & 0x20) != 0 {
+                        let detach: extern "system" fn(u64, u64) =
+                            std::mem::transmute(self.base + self.rvas.ped_detach_from_vehicle);
+                        detach(comp as u64, 0x0000_0004_0000_0038u64);
+                    }
+                }
+            }
         }
+    }
+
+    /// Raycast sincrono na fisica do mundo (`worldprobe_raycast_sync 0x0129_52e0`)
+    /// para calcular o ponto exato de impacto dos tiros do jogador.
+    #[allow(dead_code)]
+    pub fn worldprobe_raycast(
+        &self,
+        exclude_ent: usize,
+        origin: [f32; 3],
+        end: [f32; 3],
+    ) -> Option<[f32; 3]> {
+        if self.rvas.worldprobe_raycast_sync == 0
+            || !origin.iter().chain(end.iter()).all(|v| v.is_finite())
+        {
+            return None;
+        }
+        #[repr(C, align(16))]
+        struct RaySeg {
+            start: [f32; 4],
+            end: [f32; 4],
+        }
+        #[repr(C, align(16))]
+        struct RayRes {
+            hit_pos: [f32; 4],
+            hit_normal: [f32; 4],
+            hit_inst: u64,
+            flags_u16: u16,
+            _pad: [u8; 22],
+        }
+        let seg = RaySeg {
+            start: [origin[0], origin[1], origin[2], 0.0],
+            end: [end[0], end[1], end[2], 0.0],
+        };
+        let mut out = RayRes {
+            hit_pos: [0.0; 4],
+            hit_normal: [0.0, 0.0, 1.0, 0.0],
+            hit_inst: 0xFFFF_FFFF_0000_0000,
+            flags_u16: 0xFFFF,
+            _pad: [0u8; 22],
+        };
+        // SAFETY: ABI verificada 5-arg `worldprobe_raycast_sync` (main thread).
+        unsafe {
+            let cast: extern "system" fn(*const RaySeg, *mut RayRes, *const u8, u32, u64) -> i32 =
+                std::mem::transmute(self.base + self.rvas.worldprobe_raycast_sync);
+            let hit = cast(&seg, &mut out, exclude_ent as *const u8, 0x1FF, 0);
+            if hit != 0 && out.hit_pos[0..3].iter().all(|v| v.is_finite()) {
+                Some([out.hit_pos[0], out.hit_pos[1], out.hit_pos[2]])
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Derruba o ped em ragdoll real (usado quando o jogador entra em estado `DOWNED` aguardando Revive).
+    pub fn set_ped_downed_ragdoll(&self, ped: usize, downed: bool) {
+        if !self.is_ped_live(ped) {
+            return;
+        }
+        // SAFETY: `set_ped_can_ragdoll` + `give_ped_nm_message` verificados na 1.0.2.1.
+        unsafe {
+            if self.rvas.set_ped_can_ragdoll != 0 {
+                let f: extern "system" fn(u64, u8) =
+                    std::mem::transmute(self.base + self.rvas.set_ped_can_ragdoll);
+                f(ped as u64, u8::from(downed));
+            }
+            if downed && self.rvas.give_ped_nm_message != 0 {
+                let nm: extern "system" fn(u64, i32, i32) =
+                    std::mem::transmute(self.base + self.rvas.give_ped_nm_message);
+                nm(ped as u64, 1, 0);
+            }
+        }
+    }
+
+    /// Procura se o outro protagonista da historia (Lucia ou Jason) ja existe vivo perto de voce
+    /// (evita duplicar duas Lucias iguais na mesma cena durante missoes da campanha!).
+    pub fn find_story_partner_ped(
+        &self,
+        local_ped: usize,
+        local_pos: [f32; 3],
+        want_protag: Protag,
+    ) -> Option<usize> {
+        let want_model = match want_protag {
+            Protag::Jason => self.rvas.protag_model_hash_0,
+            Protag::Lucia => self.rvas.protag_model_hash_1,
+            Protag::Custom => return None,
+        };
+        let mut best: Option<(usize, f32)> = None;
+        let max_d2 = 75.0 * 75.0;
+        self.iter_pool(self.rvas.ped_pool, |ent| {
+            if ent == local_ped {
+                return;
+            }
+            if self.entity_model_hash64(ent) != want_model {
+                return;
+            }
+            let Some((p, _)) = self.entity_pos_heading(ent) else {
+                return;
+            };
+            let d2 = dist_sq(local_pos, p);
+            if d2 <= max_d2 {
+                let (hp, _) = self.ped_health(ent);
+                if hp > 1.0 && best.is_none_or(|(_, bd)| d2 < bd) {
+                    best = Some((ent, d2));
+                }
+            }
+        });
+        best.map(|(ent, _)| ent)
+    }
+
+    /// Aplica dano de tiro remoto (`CoopEvent::Shot`) no NPC mais proximo do ponto de impacto.
+    pub fn apply_shot_impact_near(
+        &self,
+        target_pos: [f32; 3],
+        damage: i32,
+        exclude_ptrs: &[usize],
+    ) -> bool {
+        self.apply_remote_hit_to_npc(0, target_pos, damage, false, exclude_ptrs)
     }
 
     pub fn detect_protag(&self, ped: usize) -> Protag {

@@ -155,6 +155,11 @@ impl Roster {
     }
 }
 
+/// Constantes especiais de `PlayerState::veh_seat` e `riding_slot`.
+pub const SEAT_ON_FOOT: i8 = -128;
+pub const SEAT_DRIVER: i8 = -1;
+pub const NO_RIDING_SLOT: u8 = 0xFF;
+
 /// Pacote `VCP3` (108 bytes fixos): estado completo de um jogador a 20 Hz.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerState {
@@ -179,6 +184,16 @@ pub struct PlayerState {
     pub veh_pos: [f32; 3],
     pub veh_heading: f32,
     pub aim_target: [f32; 3],
+    /// `-128` = a pe, `-1` = motorista, `0..=15` = banco do passageiro.
+    pub veh_seat: i8,
+    /// `0xFF` = nao esta de carona no carro de ninguem; `0..=3` = slot do motorista parceiro.
+    pub riding_slot: u8,
+    /// Mistura de clima `0..=255` (`0.0..=1.0`) entre `weather_hash` e `weather_hash2`.
+    pub weather_mix: u8,
+    /// Segundos exatos do relogio (`0..=59`).
+    pub clock_sec: u8,
+    /// Segundo hash de clima (`GET_CURR_WEATHER_STATE`) para transicao fiel de ceu/chuva.
+    pub weather_hash2: u32,
 }
 
 impl Default for PlayerState {
@@ -205,6 +220,11 @@ impl Default for PlayerState {
             veh_pos: [0.0; 3],
             veh_heading: 0.0,
             aim_target: [0.0; 3],
+            veh_seat: SEAT_ON_FOOT,
+            riding_slot: NO_RIDING_SLOT,
+            weather_mix: 0,
+            clock_sec: 0,
+            weather_hash2: 0,
         }
     }
 }
@@ -242,7 +262,11 @@ impl PlayerState {
         for i in 0..3 {
             b[88 + i * 4..92 + i * 4].copy_from_slice(&self.aim_target[i].to_le_bytes());
         }
-        // b[100..108] reservado (zero)
+        b[100] = self.veh_seat as u8;
+        b[101] = self.riding_slot;
+        b[102] = self.weather_mix;
+        b[103] = self.clock_sec;
+        b[104..108].copy_from_slice(&self.weather_hash2.to_le_bytes());
         b
     }
 
@@ -253,10 +277,34 @@ impl PlayerState {
         let f32_at = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let flags = u16::from_le_bytes(b[12..14].try_into().unwrap());
         let aim_target = if b.len() >= 100 {
             [f32_at(88), f32_at(92), f32_at(96)]
         } else {
             [0.0; 3]
+        };
+        let (veh_seat, riding_slot, weather_mix, clock_sec, weather_hash2) = if b.len() >= 108 {
+            // Retrocompatibilidade com v1.3.1 que enviava zeros em b[100..108]
+            let raw_seat = b[100] as i8;
+            let raw_ride = b[101];
+            let all_zero = b[100..108].iter().all(|&x| x == 0);
+            if all_zero {
+                let inferred_seat = if (flags & pflags::IN_VEHICLE) != 0 {
+                    SEAT_DRIVER
+                } else {
+                    SEAT_ON_FOOT
+                };
+                (inferred_seat, NO_RIDING_SLOT, 0, 0, 0)
+            } else {
+                (raw_seat, raw_ride, b[102], b[103], u32_at(104))
+            }
+        } else {
+            let inferred_seat = if (flags & pflags::IN_VEHICLE) != 0 {
+                SEAT_DRIVER
+            } else {
+                SEAT_ON_FOOT
+            };
+            (inferred_seat, NO_RIDING_SLOT, 0, 0, 0)
         };
         Some(Self {
             slot: b[4],
@@ -264,7 +312,7 @@ impl PlayerState {
             wanted: b[6],
             gait: b[7],
             seq: u32_at(8),
-            flags: u16::from_le_bytes(b[12..14].try_into().unwrap()),
+            flags,
             hp: i16::from_le_bytes(b[14..16].try_into().unwrap()),
             max_hp: i16::from_le_bytes(b[16..18].try_into().unwrap()),
             clock_hour: b[18],
@@ -280,6 +328,11 @@ impl PlayerState {
             veh_pos: [f32_at(72), f32_at(76), f32_at(80)],
             veh_heading: f32_at(84),
             aim_target,
+            veh_seat,
+            riding_slot,
+            weather_mix,
+            clock_sec,
+            weather_hash2,
         })
     }
 }
@@ -747,10 +800,22 @@ mod tests {
             veh_pos: [121.0, -450.0, 18.0],
             veh_heading: 1.55,
             aim_target: [155.0, -420.0, 19.5],
+            veh_seat: 1,
+            riding_slot: 0,
+            weather_mix: 128,
+            clock_sec: 45,
+            weather_hash2: 0x55667788,
         };
         let bytes = st.encode();
         assert_eq!(bytes.len(), PLAYER_STATE_LEN);
         assert_eq!(PlayerState::decode(&bytes), Some(st));
+
+        // Retrocompatibilidade: pacotes v1.3.1 tinham b[100..108] = 0
+        let mut legacy = bytes;
+        legacy[100..108].fill(0);
+        let dec = PlayerState::decode(&legacy).unwrap();
+        assert_eq!(dec.veh_seat, SEAT_DRIVER);
+        assert_eq!(dec.riding_slot, NO_RIDING_SLOT);
     }
 
     #[test]

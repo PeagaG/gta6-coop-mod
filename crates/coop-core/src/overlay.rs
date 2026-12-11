@@ -7,6 +7,11 @@
 //! - Custo ~0.00 ms no pipeline de GPU do GTA VI.
 //! - Navegacao limpa: F5 abre/fecha | Setas Cima/Baixo/Esq/Dir | Enter confirma | Backspace fecha.
 
+use crate::input::{
+    GamepadTracker, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_DPAD_DOWN,
+    XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
+    XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -178,10 +183,19 @@ pub struct RoomEntryUi {
     pub badge: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct NametagUi {
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub text: String,
+    pub downed: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HudSnapshot {
     pub active: bool,
     pub show_hud: bool,
+    pub show_nametags: bool,
     pub is_host: bool,
     pub online: u8,
     pub room_max: u8,
@@ -197,8 +211,9 @@ pub struct HudSnapshot {
     pub has_duffel: bool,
     pub npc_count: usize,
     pub public_rooms: Vec<RoomEntryUi>,
+    pub nametags: Vec<NametagUi>,
     pub sky_banner: Option<String>,
-    pub pickup_prompt: Option<String>,
+    pub action_prompt: Option<String>,
     pub downed_secs_left: Option<u64>,
     pub swap_prompt: Option<String>,
     pub heist_banner: Option<String>,
@@ -214,6 +229,7 @@ pub enum UiAction {
     LeaveRoomSolo,
     UploadHostSaveNow,
     ToggleHud,
+    ToggleNametags,
     RequestSwapProtag,
     AcceptSwapOrRevive,
     BoardOrTpPartner,
@@ -283,6 +299,11 @@ fn build_tab_items(tab: usize, s: &HudSnapshot) -> Vec<MenuItem> {
                 value: on_off(s.show_hud),
                 action: UiAction::ToggleHud,
             });
+            v.push(MenuItem {
+                label: "Mostrar Nametag 3D sobre o Amigo".into(),
+                value: on_off(s.show_nametags),
+                action: UiAction::ToggleNametags,
+            });
             v
         }
         1 => vec![
@@ -293,12 +314,12 @@ fn build_tab_items(tab: usize, s: &HudSnapshot) -> Vec<MenuItem> {
             },
             MenuItem {
                 label: "Aceitar Troca / Reanimar Parceiro".into(),
-                value: "F11".into(),
+                value: "F11 / Y".into(),
                 action: UiAction::AcceptSwapOrRevive,
             },
             MenuItem {
                 label: "Entrar de Carona / Ir ate Amigo".into(),
-                value: "F12".into(),
+                value: "Y/F/F12".into(),
                 action: UiAction::BoardOrTpPartner,
             },
             MenuItem {
@@ -500,7 +521,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
     // SAFETY: cria janela Win32 compacta (ZERO WS_EX_LAYERED / ZERO alpha sobre a tela do jogo!).
     // A janela assume apenas o tamanho exato do painel ativo (pilula HUD ou Menu F5) e fica
     // totalmente oculta (`SW_HIDE`) quando o jogo nao esta em foco (nunca aparece sobre o CMD!).
-    let (hwnd, my_pid) = unsafe {
+    let (hwnd, tag_hwnds, my_pid) = unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
@@ -536,7 +557,28 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             return;
         }
         ShowWindow(hwnd, SW_HIDE);
-        (hwnd, GetCurrentProcessId())
+        let mut tag_hwnds = [std::ptr::null_mut(); 3];
+        for slot in &mut tag_hwnds {
+            let th = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                160,
+                24,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null_mut(),
+            );
+            if !th.is_null() {
+                ShowWindow(th, SW_HIDE);
+            }
+            *slot = th;
+        }
+        (hwnd, tag_hwnds, GetCurrentProcessId())
     };
 
     let face = to_wide("Segoe UI");
@@ -559,15 +601,25 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
     let mut rt_prev = false;
     let mut ent_prev = false;
     let mut bk_prev = false;
+    let mut pad = GamepadTracker::default();
     let mut is_shown = false;
+    let mut tag_shown = [false; 3];
 
     while !stop.load(Ordering::Relaxed) {
         let mut msg = Msg::default();
-        // SAFETY: drena fila de mensagens da janela overlay.
+        // SAFETY: drena fila de mensagens da janela overlay e das plaquinhas 3D.
         unsafe {
             while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            for th in tag_hwnds {
+                if !th.is_null() {
+                    while PeekMessageW(&mut msg, th, 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
             }
         }
 
@@ -580,7 +632,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             } else {
                 let mut fg_pid = 0u32;
                 GetWindowThreadProcessId(fg, &mut fg_pid);
-                if fg_pid == my_pid && fg != hwnd {
+                if fg_pid == my_pid && fg != hwnd && !tag_hwnds.contains(&fg) {
                     let mut rc = Rect::default();
                     if GetWindowRect(fg, &mut rc) != 0 && rc.right > rc.left && rc.bottom > rc.top {
                         Some(rc)
@@ -599,6 +651,13 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                 unsafe { ShowWindow(hwnd, SW_HIDE) };
                 is_shown = false;
             }
+            for (i, &th) in tag_hwnds.iter().enumerate() {
+                if tag_shown[i] && !th.is_null() {
+                    // SAFETY: oculta plaquinha 3D fora do foco do jogo.
+                    unsafe { ShowWindow(th, SW_HIDE) };
+                    tag_shown[i] = false;
+                }
+            }
             std::thread::sleep(Duration::from_millis(40));
             continue;
         };
@@ -609,29 +668,36 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             sel_idx = items.len() - 1;
         }
 
-        // Entradas de teclado do Menu (apenas com o jogo em foco!)
-        if key_edge(VK_F5, &mut f5_prev) {
+        // Entradas de teclado + Controle Xbox/PS (LB+RB abre/fecha, D-Pad navega, A confirma, B fecha)
+        pad.poll();
+        let pad_toggle = pad.is_down(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)
+            && pad.just_pressed(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER);
+        if key_edge(VK_F5, &mut f5_prev) || pad_toggle {
             menu_open = !menu_open;
         }
         if menu_open {
-            if key_edge(VK_BACK, &mut bk_prev) {
+            if key_edge(VK_BACK, &mut bk_prev) || pad.just_pressed(XINPUT_GAMEPAD_B) {
                 menu_open = false;
             }
-            if key_edge(VK_LEFT, &mut lt_prev) {
+            if key_edge(VK_LEFT, &mut lt_prev) || pad.just_pressed(XINPUT_GAMEPAD_DPAD_LEFT) {
                 tab_idx = if tab_idx == 0 { TABS.len() - 1 } else { tab_idx - 1 };
                 sel_idx = 0;
             }
-            if key_edge(VK_RIGHT, &mut rt_prev) {
+            if key_edge(VK_RIGHT, &mut rt_prev) || pad.just_pressed(XINPUT_GAMEPAD_DPAD_RIGHT) {
                 tab_idx = (tab_idx + 1) % TABS.len();
                 sel_idx = 0;
             }
-            if key_edge(VK_UP, &mut up_prev) && !items.is_empty() {
+            if (key_edge(VK_UP, &mut up_prev) || pad.just_pressed(XINPUT_GAMEPAD_DPAD_UP))
+                && !items.is_empty()
+            {
                 sel_idx = if sel_idx == 0 { items.len() - 1 } else { sel_idx - 1 };
             }
-            if key_edge(VK_DOWN, &mut dn_prev) && !items.is_empty() {
+            if (key_edge(VK_DOWN, &mut dn_prev) || pad.just_pressed(XINPUT_GAMEPAD_DPAD_DOWN))
+                && !items.is_empty()
+            {
                 sel_idx = (sel_idx + 1) % items.len();
             }
-            if key_edge(VK_RETURN, &mut ent_prev)
+            if (key_edge(VK_RETURN, &mut ent_prev) || pad.just_pressed(XINPUT_GAMEPAD_A))
                 && let Some(it) = items.get(sel_idx)
             {
                 let act = it.action;
@@ -681,8 +747,8 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                 w: bw,
                 h: 44,
             }
-        } else if snap.pickup_prompt.is_some() {
-            let pw = 520.min(gw - 40);
+        } else if snap.action_prompt.is_some() {
+            let pw = 540.min(gw - 40);
             DrawMode::Pickup {
                 x: grc.left + (gw - pw) / 2,
                 y: grc.top + gh - 140,
@@ -769,12 +835,12 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         }
                     }
                     DrawMode::Pickup { .. } => {
-                        if let Some(pick_msg) = &snap.pickup_prompt {
+                        if let Some(act_msg) = &snap.action_prompt {
                             fill(mdc, 0, 0, ww, wh, rgb(14, 24, 34));
                             fill(mdc, 0, 0, ww, 3, neon_gold);
                             fill(mdc, 0, wh - 3, ww, wh, neon_cyan);
                             SelectObject(mdc, font_body);
-                            draw_text(mdc, pick_msg, 12, 10, ww - 12, wh - 6, neon_gold, 1);
+                            draw_text(mdc, act_msg, 12, 10, ww - 12, wh - 6, neon_gold, 1);
                         }
                     }
                     DrawMode::HudPill { .. } => {
@@ -838,7 +904,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         SelectObject(mdc, font_title);
                         draw_text(
                             mdc,
-                            "GTA VI CO-OP UNIVERSAL  v1.3.1",
+                            "GTA VI CO-OP UNIVERSAL  v1.4.0",
                             14,
                             12,
                             ww - 14,
@@ -906,14 +972,70 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
             }
         }
 
+        // Renderiza Nametags 3D compactos em cima da cabeca dos amigos (ocultos quando menu aberto ou sky ativo)
+        let allow_tags = snap.show_nametags && !menu_open && snap.sky_banner.is_none();
+        for (i, &th) in tag_hwnds.iter().enumerate() {
+            if th.is_null() {
+                continue;
+            }
+            if allow_tags && let Some(tag) = snap.nametags.get(i) {
+                let tw = ((tag.text.chars().count() as i32) * 8 + 22).clamp(90, 260);
+                let th_px = 24;
+                let tx = grc.left + (tag.x_norm * gw as f32) as i32 - tw / 2;
+                let ty = grc.top + (tag.y_norm * gh as f32) as i32 - th_px - 4;
+                // SAFETY: mini-janela solida compacta exatamente sobre a cabeca do parceiro.
+                unsafe {
+                    SetWindowPos(
+                        th,
+                        HWND_TOPMOST,
+                        tx,
+                        ty,
+                        tw,
+                        th_px,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    tag_shown[i] = true;
+                    let wdc = GetDC(th);
+                    if !wdc.is_null() {
+                        let mdc = CreateCompatibleDC(wdc);
+                        let bmp = CreateCompatibleBitmap(wdc, tw, th_px);
+                        let old_bmp = SelectObject(mdc, bmp);
+                        SetBkMode(mdc, TRANSPARENT_BK);
+                        let border = if tag.downed { rgb(255, 65, 65) } else { rgb(0, 229, 255) };
+                        let bg = if tag.downed { rgb(62, 14, 22) } else { rgb(14, 18, 30) };
+                        let txt = if tag.downed { rgb(255, 220, 80) } else { rgb(242, 248, 255) };
+                        fill(mdc, 0, 0, tw, th_px, bg);
+                        fill(mdc, 0, 0, tw, 2, border);
+                        fill(mdc, 0, th_px - 2, tw, th_px, border);
+                        SelectObject(mdc, font_small);
+                        draw_text(mdc, &tag.text, 6, 4, tw - 6, th_px - 3, txt, 1);
+                        BitBlt(wdc, 0, 0, tw, th_px, mdc, 0, 0, SRCCOPY);
+                        SelectObject(mdc, old_bmp);
+                        DeleteObject(bmp);
+                        DeleteDC(mdc);
+                        ReleaseDC(th, wdc);
+                    }
+                }
+            } else if tag_shown[i] {
+                // SAFETY: oculta plaquinha quando amigo saiu da tela ou menu esta aberto.
+                unsafe { ShowWindow(th, SW_HIDE) };
+                tag_shown[i] = false;
+            }
+        }
+
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    // SAFETY: limpa fontes e janela Win32 antes de encerrar a thread.
+    // SAFETY: limpa fontes e janelas Win32 antes de encerrar a thread.
     unsafe {
         DeleteObject(font_title);
         DeleteObject(font_body);
         DeleteObject(font_small);
+        for th in tag_hwnds {
+            if !th.is_null() {
+                DestroyWindow(th);
+            }
+        }
         DestroyWindow(hwnd);
     }
 }

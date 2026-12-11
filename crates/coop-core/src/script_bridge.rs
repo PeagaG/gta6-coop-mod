@@ -80,6 +80,23 @@ mod nat {
     pub const GET_GAMEPLAY_CAM_COORD: usize = 0x03cd_1e40;
     pub const GET_GAMEPLAY_CAM_ROT: usize = 0x03cd_1fc0;
 
+    // Estados de tela / cutscene
+    pub const IS_SCREEN_FADED_OUT: usize = 0x03cd_4910;
+    pub const IS_SCREEN_FADING_OUT: usize = 0x03cd_49b0;
+    pub const GET_IS_LOADING_SCREEN_ACTIVE: usize = 0x03cc_e040;
+    pub const IS_PLAYER_SWITCH_IN_PROGRESS: usize = 0x0445_fe00;
+    pub const IS_CUTSCENE_ACTIVE: usize = 0x0450_2bd0;
+
+    // Clima & Relogio exatos + Projecao 3D->2D (Nametag na cabeca do amigo)
+    pub const GET_CLOCK_HOURS: usize = 0x03cd_0e10;
+    pub const GET_CLOCK_MINUTES: usize = 0x03cd_0e60;
+    pub const GET_CLOCK_SECONDS: usize = 0x03cd_0f00;
+    pub const SET_CLOCK_TIME: usize = 0x03cd_69a0;
+    pub const GET_CURR_WEATHER_STATE: usize = 0x03e8_89d0;
+    pub const SET_CURR_WEATHER_STATE: usize = 0x03e9_2010;
+    pub const GET_ENTITY_COORDS: usize = 0x03c0_9d00;
+    pub const GET_SCREEN_COORD_FROM_WORLD_COORD: usize = 0x03c0_c570;
+
     // Tasks reais de movimento e acoes
     pub const TASK_GO_TO_COORD_ANY_MEANS: usize = 0x044c_5ef0;
     pub const TASK_STAND_STILL: usize = 0x044c_84e0;
@@ -122,6 +139,23 @@ struct Cells([u64; 16]);
 
 type NativeHandler = unsafe extern "C" fn(*mut NativeCtx);
 
+/// Hora (h, m, s) e clima exatos (`GET_CURR_WEATHER_STATE`: tipo 1, tipo 2 e mistura `0..1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WorldEnv {
+    pub clock: [u8; 3],
+    pub weather: [u32; 2],
+    pub mix: f32,
+}
+
+/// Plaquinha 3D projetada na tela em cima da cabeca de cada parceiro.
+#[derive(Debug, Clone)]
+pub struct ProjectedNametag {
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub text: String,
+    pub downed: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalScriptStatus {
@@ -140,12 +174,18 @@ pub struct LocalScriptStatus {
     pub weapon: u32,
     pub aiming: bool,
     pub aim_target: [f32; 3],
+    pub cam_pos: [f32; 3],
+    pub screen_busy: bool,
+    pub in_cutscene: bool,
+    pub env: Option<WorldEnv>,
 }
 
 /// Comandos desejados pela sessao Co-op para um puppet especifico (`ped_ptr`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PuppetOrder {
     pub handle: [u64; 2],
+    /// Se `true`, o puppet esta sentado num carro (nao emite tasks a pe que o expulsariam!).
+    pub in_vehicle: bool,
     /// Andar ate `(world_pos, speed 1.0=andar / 2.0=trotar / 3.0=correr)`. `None` = parar em pe.
     pub walk: Option<([f32; 3], f32)>,
     /// Mirar enquanto anda: `Some((walk_to, aim_at))`.
@@ -156,6 +196,10 @@ pub struct PuppetOrder {
     pub jump_seq: u32,
     /// Arma na mao (0 = desarmado).
     pub weapon: u32,
+    /// Texto da plaquinha 3D em cima da cabeca (ex.: `"Lucia • 12m"`).
+    pub nametag: Option<String>,
+    /// Parceiro caido aguardando Revive (destaca nametag em vermelho/dourado).
+    pub downed: bool,
 }
 
 #[derive(Default)]
@@ -220,9 +264,16 @@ static LOCAL_STATUS: Mutex<LocalScriptStatus> = Mutex::new(LocalScriptStatus {
     weapon: 0,
     aiming: false,
     aim_target: [0.0; 3],
+    cam_pos: [0.0; 3],
+    screen_busy: false,
+    in_cutscene: false,
+    env: None,
 });
 static PUPPETS: Mutex<Option<HashMap<usize, PuppetRuntime>>> = Mutex::new(None);
 static WEAPON_CACHE: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+static WORLD_TARGET: Mutex<Option<WorldEnv>> = Mutex::new(None);
+static WORLD_NEXT_FRAME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static NAMETAGS: Mutex<Vec<ProjectedNametag>> = Mutex::new(Vec::new());
 
 thread_local! {
     static REENTRANT: Cell<bool> = const { Cell::new(false) };
@@ -236,6 +287,16 @@ pub fn local_status() -> LocalScriptStatus {
     *LOCAL_STATUS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Define o relogio + clima exato do Host que o Cliente deve seguir (ou `None` no Host/Solo).
+pub fn set_world_env_target(env: Option<WorldEnv>) {
+    *WORLD_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = env;
+}
+
+/// Retorna todas as plaquinhas 3D visiveis na tela neste frame para o overlay desenhar.
+pub fn projected_nametags() -> Vec<ProjectedNametag> {
+    NAMETAGS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Atualiza (ou registra) as ordens de animacao/acao para um puppet (`ped_ptr`).
 pub fn upsert_puppet_order(ped_ptr: usize, order: PuppetOrder) {
     if ped_ptr == 0 || order.handle == [0, 0] {
@@ -243,8 +304,9 @@ pub fn upsert_puppet_order(ped_ptr: usize, order: PuppetOrder) {
     }
     let mut guard = PUPPETS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    map.entry(ped_ptr)
-        .and_modify(|rt| {
+    match map.entry(ped_ptr) {
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            let rt = e.get_mut();
             if rt.order.handle != order.handle {
                 *rt = PuppetRuntime {
                     order,
@@ -253,11 +315,14 @@ pub fn upsert_puppet_order(ped_ptr: usize, order: PuppetOrder) {
             } else {
                 rt.order = order;
             }
-        })
-        .or_insert_with(|| PuppetRuntime {
-            order,
-            ..PuppetRuntime::default()
-        });
+        }
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(PuppetRuntime {
+                order,
+                ..PuppetRuntime::default()
+            });
+        }
+    }
 }
 
 /// Remove um puppet do gerenciamento da script thread (quando destruido ou desconectado).
@@ -376,6 +441,12 @@ pub fn uninstall() {
     }
     if let Ok(mut map) = PUPPETS.lock() {
         *map = None;
+    }
+    if let Ok(mut tags) = NAMETAGS.lock() {
+        tags.clear();
+    }
+    if let Ok(mut wt) = WORLD_TARGET.lock() {
+        *wt = None;
     }
 }
 
@@ -622,10 +693,13 @@ unsafe fn step_script_frame(base: usize) {
             }
 
             let player_idx = call_native(base, nat::GET_PLAYER_INDEX, &[])[0] as u32;
+            let cam = cells_vec3(&call_native(base, nat::GET_GAMEPLAY_CAM_COORD, &[]));
+            if cam.iter().all(|v| v.is_finite() && v.abs() < 50_000.0) {
+                st.cam_pos = cam;
+            }
             st.aiming = native_bool(base, nat::IS_PLAYER_FREE_AIMING, &[u64::from(player_idx)])
                 || native_bool(base, nat::IS_AIM_CAM_ACTIVE, &[]);
-            if st.aiming {
-                let cam = cells_vec3(&call_native(base, nat::GET_GAMEPLAY_CAM_COORD, &[]));
+            if st.aiming || st.shooting {
                 let rot = cells_vec3(&call_native(base, nat::GET_GAMEPLAY_CAM_ROT, &[2]));
                 if let Some(pt) = aim_point_from_cam(cam, rot) {
                     st.aim_target = pt;
@@ -634,22 +708,133 @@ unsafe fn step_script_frame(base: usize) {
                 }
             }
         }
+        st.screen_busy = native_bool(base, nat::IS_SCREEN_FADED_OUT, &[])
+            || native_bool(base, nat::IS_SCREEN_FADING_OUT, &[])
+            || native_bool(base, nat::GET_IS_LOADING_SCREEN_ACTIVE, &[])
+            || native_bool(base, nat::IS_PLAYER_SWITCH_IN_PROGRESS, &[]);
+        st.in_cutscene = native_bool(base, nat::IS_CUTSCENE_ACTIVE, &[]);
+
+        // Leitura exata de relogio (h:m:s) e clima (tipo 1 + tipo 2 + mistura)
+        let h = call_native(base, nat::GET_CLOCK_HOURS, &[])[0] as i32;
+        let m = call_native(base, nat::GET_CLOCK_MINUTES, &[])[0] as i32;
+        let sec = call_native(base, nat::GET_CLOCK_SECONDS, &[])[0] as i32;
+        if (0..24).contains(&h) && (0..60).contains(&m) && (0..60).contains(&sec) {
+            let mut wa = [0u64; 2];
+            let mut wb = [0u64; 2];
+            let mut wc = [0u64; 4];
+            call_native(
+                base,
+                nat::GET_CURR_WEATHER_STATE,
+                &[
+                    wa.as_mut_ptr() as u64,
+                    wb.as_mut_ptr() as u64,
+                    wc.as_mut_ptr() as u64,
+                ],
+            );
+            let mix = f32::from_bits(wc[0] as u32);
+            st.env = Some(WorldEnv {
+                clock: [h as u8, m as u8, sec as u8],
+                weather: [wa[0] as u32, wb[0] as u32],
+                mix: if mix.is_finite() {
+                    mix.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+            });
+        }
+
+        // Sincronia nativa de clima/hora no Cliente (no max 1x/segundo e nunca em cutscene!)
+        if !st.screen_busy
+            && !st.in_cutscene
+            && frame >= WORLD_NEXT_FRAME.load(Ordering::Relaxed)
+        {
+            WORLD_NEXT_FRAME.store(frame + 60, Ordering::Relaxed);
+            if let Some(target) = WORLD_TARGET.try_lock().ok().and_then(|t| *t)
+                && let Some(mine) = st.env
+            {
+                let mins = |c: [u8; 3]| i32::from(c[0]) * 60 + i32::from(c[1]);
+                let d = (mins(mine.clock) - mins(target.clock)).rem_euclid(1440);
+                if d.min(1440 - d) > 3 {
+                    call_native(
+                        base,
+                        nat::SET_CLOCK_TIME,
+                        &[
+                            u64::from(target.clock[0]),
+                            u64::from(target.clock[1]),
+                            u64::from(target.clock[2]),
+                            0,
+                        ],
+                    );
+                }
+                if target.weather[0] != 0 && mine.weather != target.weather {
+                    call_native(
+                        base,
+                        nat::SET_CURR_WEATHER_STATE,
+                        &[
+                            u64::from(target.weather[0]),
+                            u64::from(target.weather[1]),
+                            u64::from(target.mix.to_bits()),
+                            1,
+                        ],
+                    );
+                }
+            }
+        }
+
         if let Ok(mut dst) = LOCAL_STATUS.try_lock() {
             *dst = st;
         }
 
-        // 2. Aplicar tasks reais em cada puppet registrado (amigos online + Bot Parceiro)
+        // 2. Aplicar tasks reais em cada puppet registrado (amigos online) e projetar Nametags 3D
         let Ok(mut guard) = PUPPETS.try_lock() else {
             return;
         };
         let Some(map) = guard.as_mut() else {
+            if let Ok(mut tags) = NAMETAGS.try_lock() {
+                tags.clear();
+            }
             return;
         };
+        let mut tags_out = Vec::with_capacity(map.len());
         for rt in map.values_mut() {
             let pg = rt.order.handle;
             if pg == [0, 0] || !native_bool(base, nat::DOES_ENTITY_EXIST, &pg) {
                 continue;
             }
+
+            // Projeta Nametag 3D em cima da cabeca do amigo (exceto durante cutscenes/loading)
+            if !st.screen_busy
+                && !st.in_cutscene
+                && let Some(label) = &rt.order.nametag
+                && !label.is_empty()
+            {
+                let pos = cells_vec3(&call_native(base, nat::GET_ENTITY_COORDS, &[pg[0], pg[1], 1]));
+                if pos.iter().all(|v| v.is_finite()) {
+                    let head = vec3_cells([pos[0], pos[1], pos[2] + 1.15]);
+                    let mut sx = [0u64; 2];
+                    let mut sy = [0u64; 2];
+                    let on = native_bool(
+                        base,
+                        nat::GET_SCREEN_COORD_FROM_WORLD_COORD,
+                        &[
+                            head[0],
+                            head[1],
+                            sx.as_mut_ptr() as u64,
+                            sy.as_mut_ptr() as u64,
+                        ],
+                    );
+                    let (x, y) = (f32::from_bits(sx[0] as u32), f32::from_bits(sy[0] as u32));
+                    if on && (0.02..=0.98).contains(&x) && (0.04..=0.94).contains(&y) {
+                        tags_out.push(ProjectedNametag {
+                            x_norm: x,
+                            y_norm: y,
+                            text: label.clone(),
+                            downed: rt.order.downed,
+                        });
+                    }
+                }
+            }
+
             if !rt.initialized {
                 rt.initialized = true;
                 call_native(base, nat::ACTIVATE_PHYSICS, &pg);
@@ -675,6 +860,14 @@ unsafe fn step_script_frame(base: usize) {
                 call_native(base, nat::SET_ENTITY_VISIBLE, &[pg[0], pg[1], 1]);
                 call_native(base, nat::FREEZE_ENTITY_POSITION, &[pg[0], pg[1], 0]);
                 call_native(base, nat::SET_ENTITY_DYNAMIC, &[pg[0], pg[1], 1]);
+            }
+
+            // Se o amigo esta sentado dentro de um carro, NUNCA emitir tasks a pe (evita ejetar do banco!)
+            if rt.order.in_vehicle {
+                rt.walk_sent = None;
+                rt.aim_sent = None;
+                rt.crouch_prev = false;
+                continue;
             }
             if frame >= rt.flee_at {
                 rt.flee_at = frame + 12;
@@ -795,6 +988,9 @@ unsafe fn step_script_frame(base: usize) {
                     _ => {}
                 }
             }
+        }
+        if let Ok(mut tags) = NAMETAGS.try_lock() {
+            *tags = tags_out;
         }
     }
 }
