@@ -45,7 +45,7 @@ const ITEM_JEWELRY: u32 = 0x961e_de90;
 const OBJECT_SCAN_INTERVAL: Duration = Duration::from_millis(200);
 const WORLD_SETTLE_DELAY: Duration = Duration::from_secs(4);
 
-const PLAYER_SEND_INTERVAL: Duration = Duration::from_millis(50); // 20 Hz
+const PLAYER_SEND_INTERVAL: Duration = Duration::from_millis(33); // 30 Hz
 const ENTITY_SEND_INTERVAL: Duration = Duration::from_millis(166); // 6 Hz
 const HUD_PUSH_INTERVAL: Duration = Duration::from_millis(100); // 10 Hz
 const HOST_SILENCE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -148,6 +148,7 @@ pub struct CoopSession {
     f11_prev: bool,
     f12_prev: bool,
     f8_prev: bool,
+    last_shot_seq: u32,
     last_radio_sent: Instant,
     last_radio_apply: Instant,
     /// Ultima radio recebida de cada parceiro: `(quando, estacao, faixa, posicao)`.
@@ -222,13 +223,14 @@ impl CoopSession {
             public_rooms: Vec::new(),
             rooms_rx,
             toast: Some((
-                "GTA VI Co-op v1.4.7 (Modo Solo)! [F5] Criar ou Entrar em Sala".into(),
+                "GTA VI Co-op v1.4.8 (Modo Solo)! [F5] Criar ou Entrar em Sala".into(),
                 now,
             )),
             gamepad: GamepadTracker::default(),
             f11_prev: false,
             f12_prev: false,
             f8_prev: false,
+            last_shot_seq: 0,
             last_radio_sent: now,
             last_radio_apply: now,
             peer_radio: HashMap::new(),
@@ -1093,7 +1095,11 @@ impl CoopSession {
                         .entry(ps.slot)
                         .and_modify(|p| {
                             p.last_state = ps;
-                            p.glide.push_packet(ps.pos, ps.heading, now);
+                            if (ps.flags & pflags::IN_VEHICLE) != 0 && ps.veh_model != 0 {
+                                p.glide.push_state(ps.veh_pos, ps.veh_heading, ps.vel, now);
+                            } else {
+                                p.glide.push_state(ps.pos, ps.heading, ps.vel, now);
+                            }
                             p.last_seen = now;
                         })
                         .or_insert_with(|| RemotePeer {
@@ -1297,12 +1303,16 @@ impl CoopSession {
         local: &LocalSnapshot,
         sc: &script_bridge::LocalScriptStatus,
     ) {
-        if !sc.shooting
+        // Disparo novo desde o ultimo envio (o `shooting` dura 1 quadro de script e a sessao
+        // le em outro ritmo: sem o contador, muitos tiros nunca saiam).
+        let fired = sc.shot_seq != self.last_shot_seq || sc.shooting;
+        if !fired
             || self.peers.is_empty()
-            || now.duration_since(self.last_shot_sent) < Duration::from_millis(100)
+            || now.duration_since(self.last_shot_sent) < Duration::from_millis(80)
         {
             return;
         }
+        self.last_shot_seq = sc.shot_seq;
         self.last_shot_sent = now;
         let origin = [local.pos[0], local.pos[1], local.pos[2] + 0.65];
         let aim = if sc.aim_target != [0.0; 3] {
@@ -2192,7 +2202,7 @@ impl CoopSession {
                         (self.tracker.slot(idx), self.npc_slots.get_mut(&idx))
                     {
                         rep.last_snap = slot.snap;
-                        rep.glide.push_packet(slot.snap.pos, slot.snap.heading, now);
+                        rep.glide.push_state(slot.snap.pos, slot.snap.heading, slot.snap.vel, now);
                     }
                 }
                 SlotChange::Died(idx) => {
@@ -2429,12 +2439,8 @@ impl CoopSession {
 
                 if peer_in_veh && peer.veh_ptr != 0 && self.engine.is_vehicle_live(peer.veh_ptr) {
                     let vel = peer.glide.velocity();
-                    self.engine.move_vehicle(
-                        peer.veh_ptr,
-                        peer.last_state.veh_pos,
-                        vel,
-                        peer.last_state.veh_heading,
-                    );
+                    let (vpos, vh) = peer.glide.sample(now);
+                    self.engine.move_vehicle(peer.veh_ptr, vpos, vel, vh);
                     self.engine.set_vehicle_siren(
                         peer.veh_ptr,
                         (peer.last_state.flags & pflags::SIREN_ON) != 0,
@@ -2696,7 +2702,7 @@ impl CoopSession {
         }
         log_core(
             &self.cfg.stuff_dir,
-            "coop_core v1.4.7 encerrado com seguranca.",
+            "coop_core v1.4.8 encerrado com seguranca.",
         );
     }
 }

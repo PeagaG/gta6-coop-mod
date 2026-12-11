@@ -6,6 +6,12 @@ use std::f32::consts::TAU;
 use std::time::Instant;
 
 const LEAD: f32 = 0.25;
+/// Quanto tempo a previsao pela velocidade continua sem pacote novo.
+const MAX_EXTRAPOLATE: f32 = 0.30;
+/// Tempo para dissolver o erro entre a posicao mostrada e a recebida.
+const BLEND: f32 = 0.15;
+/// Erro acima disto nao e suavizado (pulo de verdade / teleporte).
+const MAX_BLEND_ERR: f32 = 3.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Glide {
@@ -16,6 +22,10 @@ pub struct Glide {
     pub at: Instant,
     pub span: f32,
     pub seen: bool,
+    /// Velocidade real informada pelo jogo de quem enviou (`push_state`).
+    pub vel: Option<[f32; 3]>,
+    /// Erro da posicao mostrada no instante do pacote, dissolvido em `BLEND`.
+    pub offset: [f32; 3],
 }
 
 impl Glide {
@@ -28,6 +38,8 @@ impl Glide {
             at: now,
             span: 0.05,
             seen: false,
+            vel: None,
+            offset: [0.0; 3],
         }
     }
 
@@ -43,9 +55,42 @@ impl Glide {
         self.seen = true;
     }
 
+    /// Pacote com a velocidade real: previsao pela velocidade (*dead reckoning*) e o erro
+    /// da posicao que ja estava na tela dissolvido em `BLEND`, sem degrau.
+    pub fn push_state(&mut self, pos: [f32; 3], heading: f32, vel: [f32; 3], now: Instant) {
+        let shown = self.seen.then(|| self.sample(now).0);
+        self.push_packet(pos, heading, now);
+        let ok = vel.iter().all(|v| v.is_finite() && v.abs() < 120.0);
+        self.vel = ok.then_some(vel);
+        self.offset = match shown {
+            Some(p) if self.vel.is_some() => {
+                let o = [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]];
+                if (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt() < MAX_BLEND_ERR {
+                    o
+                } else {
+                    [0.0; 3]
+                }
+            }
+            _ => [0.0; 3],
+        };
+    }
+
     pub fn sample(&self, now: Instant) -> ([f32; 3], f32) {
         if !self.seen {
             return (self.to, self.to_h);
+        }
+        if let Some(v) = self.vel {
+            let age = now.duration_since(self.at).as_secs_f32().max(0.0);
+            let ex = age.min(MAX_EXTRAPOLATE);
+            let k = (1.0 - age / BLEND).max(0.0);
+            let p = [
+                self.to[0] + v[0] * ex + self.offset[0] * k,
+                self.to[1] + v[1] * ex + self.offset[1] * k,
+                self.to[2] + v[2] * ex + self.offset[2] * k,
+            ];
+            let t = (age / BLEND).min(1.0);
+            let h = (self.from_h + shortest_angle(self.to_h - self.from_h) * t).rem_euclid(TAU);
+            return (p, h);
         }
         let age = now.duration_since(self.at).as_secs_f32().max(0.0);
         let t = (age / self.span.max(0.01)).min(1.0 + LEAD);
@@ -60,6 +105,9 @@ impl Glide {
     }
 
     pub fn velocity(&self) -> [f32; 3] {
+        if let Some(v) = self.vel {
+            return v;
+        }
         let s = self.span.max(0.01);
         [
             (self.to[0] - self.from[0]) / s,
@@ -76,8 +124,10 @@ impl Glide {
     /// Projeta um alvo `metres` (ex.: 30 m) a frente na direcao horizontal do deslocamento,
     /// impedindo que `TASK_GO_STRAIGHT_TO_COORD` conclua e pare a animacao de caminhada.
     pub fn carrot(&self, metres: f32) -> Option<[f32; 3]> {
-        let dx = self.to[0] - self.from[0];
-        let dy = self.to[1] - self.from[1];
+        let (dx, dy) = match self.vel {
+            Some(v) => (v[0], v[1]),
+            None => (self.to[0] - self.from[0], self.to[1] - self.from[1]),
+        };
         let len = (dx * dx + dy * dy).sqrt();
         if len < 1e-3 {
             return None;
@@ -115,5 +165,25 @@ mod tests {
         let c = g.carrot(30.0).unwrap();
         assert!((c[0] - 31.0).abs() < 0.01);
         assert!((g.speed() - 10.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn dead_reckoning_preve_e_dissolve_o_erro() {
+        let t0 = Instant::now();
+        let mut g = Glide::new([0.0; 3], 0.0, t0);
+        g.push_state([0.0; 3], 0.0, [5.0, 0.0, 0.0], t0);
+        // 100 ms depois sem pacote: previsto 0.5 m a frente.
+        let (p, _) = g.sample(t0 + Duration::from_millis(100));
+        assert!((p[0] - 0.5).abs() < 0.01);
+        // Pacote chega 0.2 m atras do mostrado: a tela nao pula, dissolve em 150 ms.
+        let t1 = t0 + Duration::from_millis(100);
+        g.push_state([0.3, 0.0, 0.0], 0.0, [5.0, 0.0, 0.0], t1);
+        let (p, _) = g.sample(t1);
+        assert!((p[0] - 0.5).abs() < 0.01);
+        let (p, _) = g.sample(t1 + Duration::from_millis(200));
+        assert!((p[0] - (0.3 + 1.0)).abs() < 0.01);
+        // Parado alem do limite: nao corre para o infinito.
+        let (p, _) = g.sample(t1 + Duration::from_secs(5));
+        assert!((p[0] - (0.3 + 1.5)).abs() < 0.01);
     }
 }

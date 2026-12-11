@@ -200,6 +200,8 @@ pub struct LocalScriptStatus {
     pub falling: bool,
     pub ragdoll: bool,
     pub shooting: bool,
+    /// Conta os quadros de script com disparo (a sessao nao perde tiro de 1 quadro).
+    pub shot_seq: u32,
     pub dead: bool,
     pub weapon: u32,
     pub aiming: bool,
@@ -295,6 +297,7 @@ static LOCAL_STATUS: Mutex<LocalScriptStatus> = Mutex::new(LocalScriptStatus {
     falling: false,
     ragdoll: false,
     shooting: false,
+    shot_seq: 0,
     dead: false,
     weapon: 0,
     aiming: false,
@@ -308,6 +311,7 @@ static PUPPETS: Mutex<Option<HashMap<usize, PuppetRuntime>>> = Mutex::new(None);
 static WEAPON_CACHE: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 static WORLD_TARGET: Mutex<Option<WorldEnv>> = Mutex::new(None);
 static WORLD_NEXT_FRAME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static SHOT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static NAMETAGS: Mutex<Vec<ProjectedNametag>> = Mutex::new(Vec::new());
 /// Dano pedido pela rede (tiro/explosao do parceiro): aplicado pela native na script thread,
 /// com o evento de dano do jogo (morte e reacao da IA normais, sem zerar a vida na memoria).
@@ -736,6 +740,10 @@ unsafe fn step_script_frame(base: usize) {
             st.falling = native_bool(base, nat::IS_PED_FALLING, &g);
             st.ragdoll = native_bool(base, nat::IS_PED_RAGDOLL, &g);
             st.shooting = native_bool(base, nat::IS_PED_SHOOTING, &g);
+            if st.shooting {
+                SHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+            }
+            st.shot_seq = SHOT_SEQ.load(Ordering::Relaxed);
             st.dead = native_bool(base, nat::IS_ENTITY_DEAD, &g);
             // O agachar do jogador nao e `TASK_DUCK` (`IS_PED_DUCKING` so ve a tarefa): mede a
             // altura da cabeca sobre a raiz do ped contra a referencia em pe.
