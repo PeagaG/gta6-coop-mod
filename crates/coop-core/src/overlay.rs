@@ -996,7 +996,7 @@ fn overlay_thread(state: Arc<Mutex<HudSnapshot>>, tx: Sender<UiAction>, stop: Ar
                         SelectObject(mdc, font_title);
                         draw_text(
                             mdc,
-                            "GTA VI CO-OP UNIVERSAL  v1.4.3",
+                            "GTA VI CO-OP UNIVERSAL  v1.4.4",
                             s(14),
                             s(12),
                             ww - s(14),

@@ -1,4 +1,4 @@
-# GTA VI Co-op Mod Universal (v1.4.3 — Edição Imersão Completa)
+# GTA VI Co-op Mod Universal (v1.4.4 — Edição Imersão Completa)
 
 Mod Co-op Standalone em Rust para **GTA VI (build Xbox `1.0.2.1`, Title ID `7952987A`)** rodando no **LarpCity** (e emuladores compatíveis), **100% independente** (não precisa do Menyoo-DX12, compatível com DLSS Frame Generation / Streamline, FSR 3 e Intel/AMD x86-64-v3).
 
@@ -9,15 +9,15 @@ Mod Co-op Standalone em Rust para **GTA VI (build Xbox `1.0.2.1`, Title ID `7952
 Copie e cole o bloco abaixo na IA do PC do seu amigo (Antigravity, Cursor, Claude Code, Codex, etc.):
 
 ```text
-Instale e configure o mod GTA VI Co-op Universal (v1.4.3) no meu PC a partir do repositório:
+Instale e configure o mod GTA VI Co-op Universal (v1.4.4) no meu PC a partir do repositório:
 https://github.com/PeagaG/gta6-coop-mod
 
 Siga estes passos exatamente nesta ordem e com segurança total:
 1. Localize automaticamente a pasta do meu emulador LarpCity onde está o `larp.exe` (ex.: `C:\Larp-Oficial\bin\larp.exe` ou outra pasta no PC). Confirme se o jogo não está aberto; se estiver, me avise para fechar antes de copiar as DLLs.
 2. FAÇA PRIMEIRO UM BACKUP COMPLETO DO MEU SAVE SOLO (`data\7952987A` dentro da pasta do LarpCity, ou `%LOCALAPPDATA%\larp\data\7952987A`) em uma pasta/zip datada de backup e confirme a contagem de arquivos copiados. Nunca apague ou sobrescreva meu save original.
-3. Baixe o pacote compilado mais recente da Release `v1.4.3` em:
+3. Baixe o pacote compilado mais recente da Release `v1.4.4` em:
    https://github.com/PeagaG/gta6-coop-mod/releases/latest
-   (arquivo `GTA6-Coop-Mod-v1.4.3-Windows-x64.zip`).
+   (arquivo `GTA6-Coop-Mod-v1.4.4-Windows-x64.zip`).
 4. Extraia o pacote e instale dentro da pasta `bin\` do meu LarpCity:
    - Se já existir um `dxgi.dll` (como Menyoo-DX12 ou OptiScaler), renomeie o existente para `dxgi_chain.dll` para chain-loading transparente.
    - Copie o `dxgi.dll` do mod para `bin\dxgi.dll`.

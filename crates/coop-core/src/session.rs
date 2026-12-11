@@ -171,46 +171,26 @@ pub struct CoopSession {
 
 impl CoopSession {
     pub fn new(game_base: usize, cfg: CoopConfig, rvas: crate::rvas::Rvas) -> Self {
-        let active = cfg.enabled;
-        let net = if active {
-            match NetClient::start(
-                cfg.relay_addr.clone(),
-                cfg.room_code.clone(),
-                cfg.player_name.clone(),
-                cfg.public_room_name.clone(),
-            ) {
-                Ok(n) => {
-                    log_core(
-                        &cfg.stuff_dir,
-                        &format!(
-                            "Conectado ao relay {} (sala='{}', nome='{}')",
-                            cfg.relay_addr, cfg.room_code, cfg.player_name
-                        ),
-                    );
-                    Some(n)
-                }
-                Err(e) => {
-                    log_core(&cfg.stuff_dir, &format!("Erro ao iniciar rede UDP: {e}"));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        // Nao inicia `OverlayUi` ainda: aguarda o primeiro frame com `local_player_ped() != 0`
-        // para garantir que o SwapChain D3D12 do emulador ja esta preso na janela real do jogo!
+        // Inicia SEMPRE em Modo Solo seguro (sem conectar automaticamente no boot!).
+        // O jogador so entra em rede quando clicar em "Criar Sala" ou "Entrar na Sala" pelo [F5 / LB+RB].
+        log_core(
+            &cfg.stuff_dir,
+            &format!(
+                "Modo Solo seguro no boot (relay={}, sala='{}', nome='{}') — use [F5] para Criar/Entrar.",
+                cfg.relay_addr, cfg.room_code, cfg.player_name
+            ),
+        );
         let rooms_rx = Some(fetch_public_rooms_async(&cfg.relay_addr));
 
         let now = Instant::now();
         Self {
             cfg,
             engine: GameEngine::new(game_base, rvas),
-            net,
+            net: None,
             ui: None,
             heist: HeistManager::default(),
             roster: None,
-            active,
+            active: false,
             show_hud: true,
             show_nametags: true,
             seq: 0,
@@ -232,7 +212,10 @@ impl CoopSession {
             sky: None,
             public_rooms: Vec::new(),
             rooms_rx,
-            toast: Some(("GTA VI Co-op v1.4.3 carregado! [F5 / LB+RB] Salas | [Home] Ocultar".into(), now)),
+            toast: Some((
+                "GTA VI Co-op v1.4.4 (Modo Solo)! [F5 / LB+RB] Criar ou Entrar em Sala".into(),
+                now,
+            )),
             gamepad: GamepadTracker::default(),
             f11_prev: false,
             f12_prev: false,
@@ -2464,6 +2447,6 @@ impl CoopSession {
         if let Some(ui) = self.ui.take() {
             ui.stop();
         }
-        log_core(&self.cfg.stuff_dir, "coop_core v1.4.3 encerrado com seguranca.");
+        log_core(&self.cfg.stuff_dir, "coop_core v1.4.4 encerrado com seguranca.");
     }
 }
